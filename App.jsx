@@ -3837,7 +3837,6 @@ export default function App() {
           onOpenRanking={() => setRankingModalOpen(true)}
           summary={candidateSummary}
           onOpenNoteList={() => setNoteListOpen(true)}
-          onOpenPedigreeGap={() => setPedigreeGapOpen(true)}
         />
       ) : (
         <>
@@ -3977,6 +3976,7 @@ export default function App() {
           importing={pedigreeImporting}
           result={pedigreeImportResult}
           onPickFile={() => pedigreeFileInputRef.current?.click()}
+          onOpenPedigreeGap={() => setPedigreeGapOpen(true)}
           onClose={() => setPedigreeImportOpen(false)}
         />
       )}
@@ -4183,7 +4183,7 @@ function CandidateScreen({
   selectedTrainers, onOpenTrainerModal, selectedBreeders, onOpenBreederModal,
   selectedMonths, onOpenMonthModal, selectedDamSires, onOpenDamSireModal,
   sortBy, setSortBy, filtersExpanded, setFiltersExpanded, filterSummaryParts,
-  onExport, onOpenRanking, summary, onOpenNoteList, onOpenPedigreeGap,
+  onExport, onOpenRanking, summary, onOpenNoteList,
 }) {
   // 件数はsummary(候補馬全体)から。フィルターの値は従来どおり ""(すべて) / category.id / CANDIDATE_NO_MARK / CANDIDATE_HAS_NOTE
   const sm = summary || { total: 0, noMarkCount: 0, noteCount: 0, perCategory: [] };
@@ -4346,14 +4346,7 @@ function CandidateScreen({
                 {selectedMonths.length === 0 ? "生年月日（月）すべて" : `生年月日（月） ${selectedMonths.length}件選択`}
               </button>
             </div>
-            <div className="flex justify-between items-center pt-1">
-              <button
-                onClick={onOpenPedigreeGap}
-                className="flex items-center gap-1 px-3 rounded-lg text-xs font-semibold"
-                style={{ color: C.gold, border: `1px solid ${C.goldSoft}`, minHeight: 40 }}
-              >
-                <Dna size={13} />血統不足
-              </button>
+            <div className="flex justify-end items-center pt-1">
               <button
                 onClick={() => setFiltersExpanded(false)}
                 className="flex items-center gap-1 px-3 rounded-lg text-xs font-semibold"
@@ -4374,14 +4367,6 @@ function CandidateScreen({
                 {filterSummaryParts.length ? filterSummaryParts.join("　") : "検索条件"}
               </span>
               <span className="flex items-center justify-center shrink-0" style={{ color: C.textDim, fontSize: 13, minWidth: 32, minHeight: 40 }}>▼</span>
-            </button>
-            <button
-              onClick={onOpenPedigreeGap}
-              className="shrink-0 flex items-center gap-1 px-3 rounded-lg text-xs font-semibold"
-              style={{ color: C.gold, border: `1px solid ${C.goldSoft}`, minHeight: 40 }}
-              aria-label="血統不足チェック"
-            >
-              <Dna size={13} />血統不足
             </button>
           </div>
         )}
@@ -4815,7 +4800,7 @@ function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, 
    POG馬データのインポートとは完全に独立した画面。ここで扱うのは
    pedigree-v1(全年度共通)のみで、horses-v1:<年度>等には触れない。
    ============================================================ */
-function PedigreeImportModal({ importing, result, onPickFile, onClose }) {
+function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap, onClose }) {
   return (
     <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
       <div
@@ -4844,11 +4829,19 @@ function PedigreeImportModal({ importing, result, onPickFile, onClose }) {
           <button
             onClick={onPickFile}
             disabled={importing}
-            className="w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 mb-4"
+            className="w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 mb-2"
             style={{ background: C.gold, color: C.bg }}
           >
             {importing ? <RefreshCw size={16} className="animate-spin" /> : <Upload size={16} />}
             血統CSVを選択
+          </button>
+          <button
+            onClick={onOpenPedigreeGap}
+            className="w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 mb-4"
+            style={{ color: C.gold, border: `1px solid ${C.goldSoft}` }}
+            aria-label="血統不足チェック"
+          >
+            <Dna size={16} />血統不足
           </button>
 
           {result && (
