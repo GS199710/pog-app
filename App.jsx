@@ -1053,7 +1053,7 @@ const INBREEDING_MAX_GENERATION = 5;
    pedigreeDBに情報が無い箇所はそこで打ち切り(null)、エラーには
    しない。
    ------------------------------------------------------------ */
-function buildAncestorTree(root, pedigreeDB, maxGeneration = PEDIGREE_MAX_GENERATION) {
+function buildAncestorTree(root, pedigreeDB, maxGeneration = PEDIGREE_MAX_GENERATION, onlySide = null) {
   const nodes = [];
   const horses = pedigreeDB?.horses || {};
   const index = getPedigreeIndex(pedigreeDB);
@@ -1064,7 +1064,7 @@ function buildAncestorTree(root, pedigreeDB, maxGeneration = PEDIGREE_MAX_GENERA
   const gen1 = [
     { side: PEDIGREE_SIDE.SIRE, ref: start.sire },
     { side: PEDIGREE_SIDE.DAM, ref: start.dam },
-  ];
+  ].filter((g) => !onlySide || g.side === onlySide); // onlySide未指定なら従来どおり両側
 
   // ノードのkeyは個体を識別するキー(馬名リンクは正規化した馬名、IDリンクは id:…)。
   // nameKeyは馬名検索用(同名の別ID馬は、keyは別だがnameKeyは同じ)。
@@ -1123,6 +1123,120 @@ function hasAncestorInDamMaleLine(root, ancestorName, pedigreeDB, maxGeneration 
 function hasAncestorOnSide(root, ancestorName, pedigreeDB, side, maxGeneration = PEDIGREE_MAX_GENERATION) {
   return findAncestorNodes(root, ancestorName, pedigreeDB, maxGeneration)
     .some((n) => n.path[0] === side);
+}
+
+/* ============================================================
+   牝系複数馬(検索): 「母」を最初の分岐とする経路に、指定した祖先が何本あるか
+   ------------------------------------------------------------
+   - 数えるのは path[0]==="dam" の経路だけ(途中に母が含まれるだけの父始まりの経路は数えない)。
+   - 同じ祖先が複数の経路に現れたら、それぞれ1本として数える。
+   - 祖先の同一性: 個体IDがある祖先はIDで、IDがない祖先は馬名で判定する。
+     同名のID付き馬が2頭以上いる馬名は、IDごと(+旧レコード=「IDなし」)に別の選択肢にする。
+   - すべて読み取りのみ。血統データ・馬データは変更しない。結果は保存しない。
+   ============================================================ */
+const DAM_LINE_COUNT_OPTIONS = [
+  { id: "", label: "指定なし", min: 1, max: null }, // 指定なし = 牝系に1本以上ある
+  { id: "e1", label: "1本", min: 1, max: 1 },
+  { id: "e2", label: "2本", min: 2, max: 2 },
+  { id: "e3", label: "3本", min: 3, max: 3 },
+  { id: "e4", label: "4本", min: 4, max: 4 },
+  { id: "r12", label: "1〜2本", min: 1, max: 2 },
+  { id: "r24", label: "2〜4本", min: 2, max: 4 },
+  { id: "r35", label: "3〜5本", min: 3, max: 5 },
+  { id: "g2", label: "2本以上", min: 2, max: null },
+  { id: "g3", label: "3本以上", min: 3, max: null },
+  { id: "g4", label: "4本以上", min: 4, max: null },
+  { id: "g5", label: "5本以上", min: 5, max: null },
+  { id: "g6", label: "6本以上", min: 6, max: null },
+];
+// 本数の範囲(両端を含む)に入っているか
+function damLineCountInRange(count, rangeId) {
+  const o = DAM_LINE_COUNT_OPTIONS.find((x) => x.id === rangeId) || DAM_LINE_COUNT_OPTIONS[0];
+  return count >= o.min && (o.max === null || count <= o.max);
+}
+
+function damLineRangeLabel(rangeId) {
+  const o = DAM_LINE_COUNT_OPTIONS.find((x) => x.id === rangeId);
+  return o ? o.label : "";
+}
+
+// 血統データにある祖先名の選択肢。{items: 表示名の配列, specs: Map(表示名 → 判定条件)}。DBごとに1回だけ作る。
+const _damLineOptionsCache = new WeakMap();
+function getDamLineOptions(db) {
+  const horses = db && db.horses;
+  if (!horses) return { items: [], specs: new Map() };
+  const cached = _damLineOptionsCache.get(horses);
+  if (cached) return cached;
+  const byName = new Map(); // 馬名キー → {name, ids:[idキー], legacy}
+  Object.keys(horses).forEach((key) => {
+    const rec = horses[key];
+    if (!rec || !rec.name) return;
+    const nk = pedigreeKey(rec.name);
+    if (!nk) return;
+    let e = byName.get(nk);
+    if (!e) { e = { name: rec.name, ids: [], legacy: false }; byName.set(nk, e); }
+    if (isPedigreeIdKey(key)) e.ids.push(key); else e.legacy = true;
+  });
+  const specs = new Map();
+  byName.forEach((e, nk) => {
+    if (e.ids.length <= 1) { specs.set(e.name, { t: "name", nk }); return; }
+    e.ids.forEach((k) => specs.set(`${e.name}（${k.slice(PEDIGREE_ID_PREFIX.length)}）`, { t: "id", key: k }));
+    if (e.legacy) specs.set(`${e.name}（IDなし）`, { t: "legacy", nk });
+  });
+  const collator = new Intl.Collator("ja");
+  const items = Array.from(specs.keys()).sort((a, b) => collator.compare(a, b));
+  const out = { items, specs };
+  _damLineOptionsCache.set(horses, out);
+  return out;
+}
+
+// 1頭の「母起点の経路」に、各条件の祖先が何本あるか(specsと同じ順の配列)
+function countDamLineAncestors(root, db, specs) {
+  const counts = new Array(specs.length).fill(0);
+  if (!specs.length || !root || !root.dam) return counts;
+  const byNk = new Map(), byKey = new Map(), byLegacy = new Map();
+  specs.forEach((sp, i) => {
+    const m = sp.t === "name" ? byNk : sp.t === "id" ? byKey : byLegacy;
+    const k = sp.t === "id" ? sp.key : sp.nk;
+    const l = m.get(k);
+    if (l) l.push(i); else m.set(k, [i]);
+  });
+  buildAncestorTree(root, db, PEDIGREE_MAX_GENERATION, PEDIGREE_SIDE.DAM).forEach((n) => {
+    if (n.path[0] !== PEDIGREE_SIDE.DAM) return;
+    const a = byNk.get(n.nameKey); if (a) a.forEach((i) => { counts[i] += 1; });
+    const b = byKey.get(n.key); if (b) b.forEach((i) => { counts[i] += 1; });
+    if (!isPedigreeIdKey(n.key)) { const c = byLegacy.get(n.key); if (c) c.forEach((i) => { counts[i] += 1; }); }
+  });
+  return counts;
+}
+
+// 馬の一覧を、牝系複数馬の条件で絞る。選択した祖先のうち1つでも本数の条件を満たせばOK(OR)。
+// 選択がなければ何もしない。計算結果は(DB・選択の組ごとに)馬ごとにキャッシュする。
+const _damLineCountCache = new WeakMap(); // db.horses → Map(選択の署名 → WeakMap(馬 → 本数の配列))
+function filterByDamLine(list, db, selectedLabels, rangeId) {
+  if (!selectedLabels || selectedLabels.length === 0) return list;
+  if (!db || !db.horses) return [];
+  const { specs: all } = getDamLineOptions(db);
+  const labels = selectedLabels.filter((l) => all.has(l));
+  if (labels.length === 0) return [];
+  const specs = labels.map((l) => all.get(l));
+  const sig = labels.join("\u0001");
+  let bySig = _damLineCountCache.get(db.horses);
+  if (!bySig) { bySig = new Map(); _damLineCountCache.set(db.horses, bySig); }
+  let byHorse = bySig.get(sig);
+  if (!byHorse) {
+    if (bySig.size >= 6) bySig.delete(bySig.keys().next().value);
+    byHorse = new WeakMap();
+    bySig.set(sig, byHorse);
+  }
+  return list.filter((h) => {
+    let counts = byHorse.get(h);
+    if (!counts) {
+      counts = countDamLineAncestors({ id: h.id, sire: h.sire, dam: h.dam, damSire: h.damSire }, db, specs);
+      byHorse.set(h, counts);
+    }
+    return counts.some((c) => damLineCountInRange(c, rangeId));
+  });
 }
 
 /* ============================================================
@@ -2605,6 +2719,9 @@ export default function App() {
   const [selectedMonths, setSelectedMonths] = useState([]);
   const [selectedDamSires, setSelectedDamSires] = useState([]);
   const [damSireModalOpen, setDamSireModalOpen] = useState(false);
+  const [selectedDamLines, setSelectedDamLines] = useState([]); // 牝系複数馬(祖先名の表示名)
+  const [damLineRange, setDamLineRange] = useState("");          // 牝系複数馬の本数(DAM_LINE_COUNT_OPTIONSのid)
+  const [damLineModalOpen, setDamLineModalOpen] = useState(false);
   const [monthModalOpen, setMonthModalOpen] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("");
   const [onlyMarked, setOnlyMarked] = useState(false);
@@ -2625,6 +2742,9 @@ export default function App() {
   const [candidateSelectedMonths, setCandidateSelectedMonths] = useState([]);
   const [candidateSelectedDamSires, setCandidateSelectedDamSires] = useState([]);
   const [candidateDamSireModalOpen, setCandidateDamSireModalOpen] = useState(false);
+  const [candidateSelectedDamLines, setCandidateSelectedDamLines] = useState([]);
+  const [candidateDamLineRange, setCandidateDamLineRange] = useState("");
+  const [candidateDamLineModalOpen, setCandidateDamLineModalOpen] = useState(false);
   const [candidateMonthModalOpen, setCandidateMonthModalOpen] = useState(false);
   const [candidateSortBy, setCandidateSortBy] = useState("name");
   const [candidateFiltersExpanded, setCandidateFiltersExpanded] = useState(false);
@@ -2787,6 +2907,8 @@ export default function App() {
       setSelectedBreeders([]);
       setSelectedMonths([]);
       setSelectedDamSires([]);
+      setSelectedDamLines([]);
+      setDamLineRange("");
       setCategoryFilter("");
       setOnlyMarked(false);
       setPage(1);
@@ -2797,6 +2919,8 @@ export default function App() {
       setCandidateSelectedBreeders([]);
       setCandidateSelectedMonths([]);
       setCandidateSelectedDamSires([]);
+      setCandidateSelectedDamLines([]);
+      setCandidateDamLineRange("");
       setCandidateMarkFilter("");
       setSelected(null);
       setScreen("list");
@@ -3296,6 +3420,9 @@ export default function App() {
       const set = new Set(selectedMonths);
       list = list.filter((h) => set.has(birthMonthOf(h.birthDate)));
     }
+    // 牝系複数馬: 母を最初の分岐とする経路に、選択した祖先が本数の条件で存在する馬(祖先はOR)。
+    // 他の条件を先に適用して絞ってから計算する。血統データは読み取りのみ。
+    list = filterByDamLine(list, pedigreeDB, selectedDamLines, damLineRange);
     // 「印ありのみ」は"印(categoryId)が付いている馬"を指す。チェック(checked)の有無とは無関係。
     if (onlyMarked) list = list.filter((h) => !!marks[h.id]?.categoryId);
     if (categoryFilter) list = list.filter((h) => marks[h.id]?.categoryId === categoryFilter);
@@ -3305,11 +3432,11 @@ export default function App() {
     if (sortBy === "birth") arr.sort((a, b) => (a.birthDate || "").localeCompare(b.birthDate || ""));
     if (sortBy === "marked") arr.sort((a, b) => (marks[b.id]?.updatedAt || 0) - (marks[a.id]?.updatedAt || 0));
     return arr;
-  }, [horses, q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, onlyMarked, categoryFilter, marks, sortBy]);
+  }, [horses, q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, pedigreeDB, onlyMarked, categoryFilter, marks, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  useEffect(() => { setPage(1); }, [q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, onlyMarked, categoryFilter, sortBy]);
+  useEffect(() => { setPage(1); }, [q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, onlyMarked, categoryFilter, sortBy]);
 
   // markedCount = 印(categoryId)が付いている頭数。checkedCount = 候補馬チェックが付いている頭数。
   // 完全に別カウントとして扱う。
@@ -3387,6 +3514,7 @@ export default function App() {
       const set = new Set(candidateSelectedMonths);
       list = list.filter((h) => set.has(birthMonthOf(h.birthDate)));
     }
+    list = filterByDamLine(list, pedigreeDB, candidateSelectedDamLines, candidateDamLineRange); // 牝系複数馬
 
     const arr = [...list];
     if (candidateSortBy === "name") arr.sort((a, b) => a.name.localeCompare(b.name, "ja"));
@@ -3422,6 +3550,7 @@ export default function App() {
   }, [
     candidateBaseHorses, marks, categories, candidateMarkFilter, candidateQuery, candidateSex, candidateRegionFilter,
     candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths, candidateSelectedDamSires, candidateSortBy,
+    candidateSelectedDamLines, candidateDamLineRange, pedigreeDB,
   ]);
 
   // 折りたたみ時に表示する、候補馬画面の検索条件の要約
@@ -3435,9 +3564,10 @@ export default function App() {
     if (candidateSelectedTrainers.length) parts.push(`調教師${candidateSelectedTrainers.length}名`);
     if (candidateSelectedBreeders.length) parts.push(`生産者${candidateSelectedBreeders.length}件`);
     if (candidateSelectedDamSires.length) parts.push(`母父${candidateSelectedDamSires.length}件`);
+    if (candidateSelectedDamLines.length) parts.push(`牝系複数馬${candidateSelectedDamLines.length}件${candidateDamLineRange ? damLineRangeLabel(candidateDamLineRange) : ""}`);
     if (candidateSelectedMonths.length) parts.push(`生まれ月${candidateSelectedMonths.length}件`);
     return parts;
-  }, [candidateQuery, candidateSex, candidateRegionFilter, candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths, candidateSelectedDamSires]);
+  }, [candidateQuery, candidateSex, candidateRegionFilter, candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths, candidateSelectedDamSires, candidateSelectedDamLines, candidateDamLineRange]);
 
   // 折りたたみ時に表示する、現在の絞り込み条件の要約(例: 「牡　調教師2名　生産者2件　◎」)
   const filterSummaryParts = useMemo(() => {
@@ -3449,6 +3579,7 @@ export default function App() {
     if (selectedTrainers.length) parts.push(`調教師${selectedTrainers.length}名`);
     if (selectedBreeders.length) parts.push(`生産者${selectedBreeders.length}件`);
     if (selectedDamSires.length) parts.push(`母父${selectedDamSires.length}件`);
+    if (selectedDamLines.length) parts.push(`牝系複数馬${selectedDamLines.length}件${damLineRange ? damLineRangeLabel(damLineRange) : ""}`);
     if (selectedMonths.length) parts.push(`生まれ月${selectedMonths.length}件`);
     if (onlyMarked) parts.push("印あり");
     if (categoryFilter) {
@@ -3456,7 +3587,7 @@ export default function App() {
       if (c) parts.push(c.mark);
     }
     return parts;
-  }, [q.sire, q.dam, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, onlyMarked, categoryFilter, categories]);
+  }, [q.sire, q.dam, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, onlyMarked, categoryFilter, categories]);
 
   // カテゴリ(印)の追加・編集・削除。すべて現在の年度の categories-v1:<年度> に
   // 保存する(marks/horsesなど他のデータには触れない)。
@@ -3754,6 +3885,7 @@ export default function App() {
                     {selectedMonths.length === 0 ? "生年月日（月）すべて" : `生年月日（月） ${selectedMonths.length}件選択`}
                   </button>
                 </div>
+                <DamLineFilterRow selected={selectedDamLines} onOpen={() => setDamLineModalOpen(true)} range={damLineRange} onRangeChange={setDamLineRange} />
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   <button
                     onClick={() => setOnlyMarked((v) => !v)}
@@ -3826,6 +3958,10 @@ export default function App() {
           onOpenBreederModal={() => setCandidateBreederModalOpen(true)}
           selectedMonths={candidateSelectedMonths}
           onOpenMonthModal={() => setCandidateMonthModalOpen(true)}
+          selectedDamLines={candidateSelectedDamLines}
+          onOpenDamLineModal={() => setCandidateDamLineModalOpen(true)}
+          damLineRange={candidateDamLineRange}
+          onDamLineRangeChange={setCandidateDamLineRange}
           selectedDamSires={candidateSelectedDamSires}
           onOpenDamSireModal={() => setCandidateDamSireModalOpen(true)}
           sortBy={candidateSortBy}
@@ -3903,6 +4039,34 @@ export default function App() {
           onChange={setSelectedDamSires}
           onClose={() => setDamSireModalOpen(false)}
           selectAllVisible
+        />
+      )}
+
+      {damLineModalOpen && (
+        <NameFilterModal
+          title="牝系複数馬を選択"
+          searchPlaceholder="祖先の馬名を検索"
+          notFoundText="該当する祖先がいません"
+          items={getDamLineOptions(pedigreeDB).items}
+          selected={selectedDamLines}
+          onChange={setSelectedDamLines}
+          onClose={() => setDamLineModalOpen(false)}
+          hideSelectAll
+          maxVisible={300}
+        />
+      )}
+
+      {candidateDamLineModalOpen && (
+        <NameFilterModal
+          title="牝系複数馬を選択"
+          searchPlaceholder="祖先の馬名を検索"
+          notFoundText="該当する祖先がいません"
+          items={getDamLineOptions(pedigreeDB).items}
+          selected={candidateSelectedDamLines}
+          onChange={setCandidateSelectedDamLines}
+          onClose={() => setCandidateDamLineModalOpen(false)}
+          hideSelectAll
+          maxVisible={300}
         />
       )}
 
@@ -4182,6 +4346,7 @@ function CandidateScreen({
   query, setQuery, sex, setSex, regionFilter, setRegionFilter,
   selectedTrainers, onOpenTrainerModal, selectedBreeders, onOpenBreederModal,
   selectedMonths, onOpenMonthModal, selectedDamSires, onOpenDamSireModal,
+  selectedDamLines, onOpenDamLineModal, damLineRange, onDamLineRangeChange,
   sortBy, setSortBy, filtersExpanded, setFiltersExpanded, filterSummaryParts,
   onExport, onOpenRanking, summary, onOpenNoteList,
 }) {
@@ -4346,6 +4511,7 @@ function CandidateScreen({
                 {selectedMonths.length === 0 ? "生年月日（月）すべて" : `生年月日（月） ${selectedMonths.length}件選択`}
               </button>
             </div>
+            <DamLineFilterRow selected={selectedDamLines} onOpen={onOpenDamLineModal} range={damLineRange} onRangeChange={onDamLineRangeChange} />
             <div className="flex justify-end items-center pt-1">
               <button
                 onClick={() => setFiltersExpanded(false)}
@@ -4657,7 +4823,38 @@ function HorseDetail({ horse, mark, checked, categories, onClose, onSetMark, onS
 /* ============================================================
    汎用: 複数選択モーダル(調教師・生産者などで共用)
    ============================================================ */
-function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, onClose, displayName, notFoundText, specialItems, hideSearch, selectAllVisible, hideSelectAll }) {
+/* 牝系複数馬の検索行: 「牝系複数馬」(複数選択)+「本数」(範囲)。馬一覧・候補馬の両方で使う。 */
+function DamLineFilterRow({ selected, onOpen, range, onRangeChange }) {
+  return (
+    <div className="flex gap-2 pt-1 items-center">
+      <button
+        onClick={onOpen}
+        className="flex-1 min-w-0 px-2 py-1.5 rounded text-xs text-left truncate"
+        style={{
+          background: C.surfaceRaised,
+          border: `1px solid ${selected.length ? C.gold : C.border}`,
+          color: selected.length ? C.gold : C.text,
+        }}
+      >
+        {selected.length === 0 ? "牝系複数馬" : `牝系複数馬 ${selected.length}件選択`}
+      </button>
+      <label className="shrink-0 flex items-center gap-1 text-xs" style={{ color: C.textDim }}>
+        本数
+        <select
+          value={range}
+          onChange={(e) => onRangeChange(e.target.value)}
+          aria-label="牝系複数馬の本数"
+          className="px-2 py-1.5 rounded text-xs compact-select"
+          style={{ background: C.surfaceRaised, border: `1px solid ${range ? C.gold : C.border}`, color: range ? C.gold : C.text }}
+        >
+          {DAM_LINE_COUNT_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+        </select>
+      </label>
+    </div>
+  );
+}
+
+function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, onClose, displayName, notFoundText, specialItems, hideSearch, selectAllVisible, hideSelectAll, maxVisible }) {
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState(selected);
   const toLabel = displayName || ((x) => x);
@@ -4667,6 +4864,9 @@ function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, 
     () => (query ? items.filter((t) => toLabel(t).includes(query)) : items),
     [items, query]
   );
+
+  // maxVisible指定時(項目が非常に多い選択肢用)は、表示する件数を絞る。未指定なら従来どおり全件表示。
+  const shown = maxVisible && visible.length > maxVisible ? visible.slice(0, maxVisible) : visible;
 
   const toggle = (t) => {
     setDraft((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
@@ -4751,11 +4951,16 @@ function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, 
             <div className="text-center py-10 text-sm" style={{ color: C.textDim }}>{notFoundText}</div>
           ) : (
             <div className="space-y-1 pb-4">
-              {visible.map((t, idx) => {
+              {shown.length < visible.length && (
+                <div className="text-xs px-1 py-1" style={{ color: C.textDim }}>
+                  候補が多いため先頭{shown.length}件のみ表示しています(全{visible.length}件)。馬名で検索して絞り込んでください。
+                </div>
+              )}
+              {shown.map((t, idx) => {
                 const checked = draft.includes(t);
                 const special = isSpecial(t);
                 // 「未定」など特別な項目の直後に区切り線を入れて、通常の名前と視覚的に分ける
-                const showDivider = idx > 0 && isSpecial(visible[idx - 1]) && !special;
+                const showDivider = idx > 0 && isSpecial(shown[idx - 1]) && !special;
                 return (
                   <React.Fragment key={t}>
                     {showDivider && <div style={{ borderTop: `1px solid ${C.border}`, margin: "6px 2px 8px" }} />}
