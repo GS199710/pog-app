@@ -606,15 +606,17 @@ async function ensurePedigreePreV2Snapshot() {
 }
 // 別名を初めて登録・解除する直前の血統DBを、固定の退避へ1回だけ残す(端末内のみ・同期対象外)。
 const PEDIGREE_PRE_ALIAS_BAK_KEY = "bak-v1:pedigree-pre-alias";
-async function ensurePedigreePreAliasSnapshot() {
+// 馬名違いの適用(リンクの付け替え)を初めて行う直前の退避(同じく1回だけ・端末内のみ)
+const PEDIGREE_PRE_NAMEFIX_BAK_KEY = "bak-v1:pedigree-pre-namefix";
+async function ensurePedigreePreAliasSnapshot(bakKey = PEDIGREE_PRE_ALIAS_BAK_KEY) {
   if (!_storageWritesEnabled) return { ok: false, error: "locked" };
   try {
-    const ex = await window.storage.getStrict(PEDIGREE_PRE_ALIAS_BAK_KEY, false);
+    const ex = await window.storage.getStrict(bakKey, false);
     if (ex.found) return { ok: true, existed: true };
     const cur = await window.storage.getStrict(PEDIGREE_STORAGE_KEY, false);
     const rec = JSON.stringify({ v: 1, savedAt: Date.now(), sourceKey: PEDIGREE_STORAGE_KEY, empty: !cur.found, raw: cur.found ? cur.value : null });
-    await window.storage.set(PEDIGREE_PRE_ALIAS_BAK_KEY, rec, false);
-    const back = await window.storage.getStrict(PEDIGREE_PRE_ALIAS_BAK_KEY, false);
+    await window.storage.set(bakKey, rec, false);
+    const back = await window.storage.getStrict(bakKey, false);
     if (!back.found || back.value !== rec) return { ok: false, error: "verify" };
     return { ok: true, created: true };
   } catch (e) {
@@ -702,7 +704,7 @@ function pedigreeRefMatchesName(horses, ref, name) {
   if (!ref || !name) return false;
   const nk = pedigreeKey(name);
   if (ref.name && pedigreeKey(ref.name) === nk) return true;
-  return isPedigreeIdKey(ref.key) && pedigreeRecordNameKeys(horses[ref.key]).has(nk);
+  return pedigreeRecordNameKeys(horses[ref.key]).has(nk); // IDなしの旧レコードに登録した別名も同じ馬とみなす
 }
 
 function getPedigreeIndex(db) {
@@ -1333,7 +1335,7 @@ function findAncestorNodes(root, ancestorName, pedigreeDB, maxGeneration = PEDIG
   // 登録済みの別名でも同じ馬(同じ個体ID)として拾う。表示名は正式名のまま。
   const horses = (pedigreeDB && pedigreeDB.horses) || {};
   return buildAncestorTree(root, pedigreeDB, maxGeneration).filter((n) => n.nameKey === targetKey
-    || (isPedigreeIdKey(n.key) && pedigreeRecordNameKeys(horses[n.key]).has(targetKey)));
+    || pedigreeRecordNameKeys(horses[n.key]).has(targetKey));
 }
 
 // ノードが「父系(root自身の父からずっと父方だけを辿った経路)」上にあるか。
@@ -1419,7 +1421,7 @@ function getDamLineOptions(db) {
   byName.forEach((e, nk) => {
     if (e.ids.length <= 1) {
       // 登録済みの別名も同じ馬(同じ個体ID)として数える
-      const al = e.ids.length === 1 ? aliasesOf(e.ids[0]) : [];
+      const al = [...(e.ids.length === 1 ? aliasesOf(e.ids[0]) : []), ...(e.legacy ? aliasesOf(nk) : [])];
       const nks = [nk, ...al.map((a) => pedigreeKey(a)).filter((x) => x && x !== nk)];
       specs.set(e.name, { t: "name", nk, nks });
       if (al.length) matchText.set(e.name, al.join(" "));
