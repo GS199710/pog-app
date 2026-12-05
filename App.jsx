@@ -1155,22 +1155,88 @@ function listRegisteredAliases(db) {
   out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return out;
 }
+/* 馬データ(CSV)の父・母・母父の馬名と、血統DBの馬名が食い違っている箇所を、別名の候補として洗い出す。
+   血統不足チェックの「馬データとの食い違い(D)」と同じ照合(classifyPedigreeGapの照合)を、読み取りだけで行う。
+   key: 食い違いの相手(血統DB側)の個体IDキー。IDのない旧レコードが相手のときは null(別名は個体IDの記録にしか付けない)。 */
+function collectNameMismatches(horse, db) {
+  const out = [];
+  if (!db || !db.horses || !horse) return out;
+  const horses = db.horses;
+  const index = getPedigreeIndex(db);
+  const push = (slot, csvName, link) => {
+    if (!link || !csvName) return;
+    const rec = horses[link];
+    // classifyPedigreeGapのlinkNameKeysと同じ規則(記録に名前があればそれ、なければ名前リンクのキー、IDリンクで名前不明なら比較しない)
+    let keys;
+    if (rec && rec.name) keys = pedigreeRecordNameKeys(rec);
+    else if (isPedigreeIdKey(link)) return;
+    else keys = new Set([link]);
+    if (keys.has(pedigreeKey(csvName))) return;
+    out.push({ slot, csvName, key: rec && rec.name && isPedigreeIdKey(link) ? link : null, dbName: (rec && rec.name) || link });
+  };
+  const startRefs = pedigreeRootRefs(horse, horses);
+  if (horse.dam && horse.damSire && startRefs.dam) {
+    const dres = resolvePedigreeSlots(horses, index, startRefs.dam);
+    if (dres.sireLink && dres.sireSrc !== "candidate") push("damSire", horse.damSire, dres.sireLink);
+  }
+  const own = startRefs.rootRec || ((horse.name && !horse.nameIsPlaceholder) ? horses[pedigreeKey(horse.name)] : null);
+  if (own) {
+    if (own.sireKey && horse.sire) push("sire", horse.sire, own.sireKey);
+    if (own.damKey && horse.dam) push("dam", horse.dam, own.damKey);
+  }
+  return out;
+}
+// 別名候補の全一覧 = 取り込みで残した候補(記録に保存済み) + 馬データとの食い違いから見つけた候補(未保存)。
+// 戻り値: {rows, noIdCount}。noIdCount = 相手がIDのない旧レコードのため登録できない食い違いの種類数。
+function listAllAliasCandidates(db, horseList) {
+  const rows = new Map(); // 重複排除キー → 行
+  const horses = (db && db.horses) || {};
+  const owner = pedigreeNameOwners(horses);
+  const rowKey = (k, name) => k + "\u0001" + pedigreeKey(name);
+  listAliasCandidates(db).forEach((c) => {
+    rows.set(rowKey(c.key, c.candidate), { ...c, stored: true, fromHorseData: false, horseCount: 0, sampleHorses: [] });
+  });
+  const noId = new Set();
+  (horseList || []).forEach((h) => {
+    collectNameMismatches(h, db).forEach((m) => {
+      if (!m.key) { noId.add(`${pedigreeKey(m.dbName)}\u0001${pedigreeKey(m.csvName)}`); return; }
+      const rk = rowKey(m.key, m.csvName);
+      let r = rows.get(rk);
+      if (!r) {
+        const rec = horses[m.key];
+        const others = (owner.get(pedigreeKey(m.csvName)) || []).filter((x) => x !== m.key);
+        r = { key: m.key, id: rec.id || m.key.slice(PEDIGREE_ID_PREFIX.length), name: rec.name || "", candidate: m.csvName,
+          blocked: others.length > 0, conflictWith: others.map((x) => ({ key: x, name: (horses[x] && horses[x].name) || "" })),
+          stored: false, fromHorseData: true, horseCount: 0, sampleHorses: [] };
+        rows.set(rk, r);
+      }
+      r.fromHorseData = true;
+      r.horseCount += 1;
+      if (r.sampleHorses.length < 3 && h.name) r.sampleHorses.push(h.name);
+    });
+  });
+  const list = Array.from(rows.values());
+  list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : (a.candidate < b.candidate ? -1 : 1)));
+  return { rows: list, noIdCount: noId.size };
+}
 // picks: [{key, candidate}]。戻り値: {db, registered, skipped:[{key, candidate, reason}]}
 function registerAliases(db, picks) {
   const horses = { ...((db && db.horses) || {}) };
   const owner = pedigreeNameOwners(horses);
   let registered = 0;
   const skipped = [];
-  (picks || []).forEach(({ key, candidate }) => {
+  (picks || []).forEach(({ key, candidate, direct }) => {
     const rec = horses[key];
     const ck = pedigreeKey(candidate);
     if (!rec || !isPedigreeIdKey(key) || !ck) { skipped.push({ key, candidate, reason: "対象の記録がありません" }); return; }
     const cands = pedigreeAliasCandidateList(rec);
-    if (!cands.some((x) => pedigreeKey(x) === ck)) { skipped.push({ key, candidate, reason: "別名候補ではありません" }); return; }
+    const inCands = cands.some((x) => pedigreeKey(x) === ck);
+    // direct: 馬データとの不一致から見つけた候補(まだ記録に保存されていない)。利用者が選んだ場合だけ登録できる。
+    if (!inCands && !direct) { skipped.push({ key, candidate, reason: "別名候補ではありません" }); return; }
     if ((owner.get(ck) || []).some((x) => x !== key)) { skipped.push({ key, candidate, reason: "別の個体IDの馬名と同じです" }); return; }
     const aliases = pedigreeAliasList(rec);
     const next = { ...rec, aliasCandidates: cands.filter((x) => pedigreeKey(x) !== ck) };
-    if (!aliases.some((x) => pedigreeKey(x) === ck) && ck !== pedigreeKey(rec.name)) next.aliases = [...aliases, cands.find((x) => pedigreeKey(x) === ck)];
+    if (!aliases.some((x) => pedigreeKey(x) === ck) && ck !== pedigreeKey(rec.name)) next.aliases = [...aliases, inCands ? cands.find((x) => pedigreeKey(x) === ck) : String(candidate).trim()];
     if (next.aliasCandidates.length === 0) delete next.aliasCandidates;
     horses[key] = next;
     const l = owner.get(ck); if (l) { if (!l.includes(key)) l.push(key); } else owner.set(ck, [key]);
@@ -4374,6 +4440,7 @@ export default function App() {
           onPickFile={() => pedigreeFileInputRef.current?.click()}
           onOpenPedigreeGap={() => setPedigreeGapOpen(true)}
           pedigreeDB={pedigreeDB}
+          horses={horses}
           onOpenAlias={() => setPedigreeAliasOpen(true)}
           onClose={() => setPedigreeImportOpen(false)}
         />
@@ -4434,6 +4501,7 @@ export default function App() {
       {pedigreeAliasOpen && (
         <PedigreeAliasModal
           pedigreeDB={pedigreeDB}
+          horses={horses}
           onApply={applyPedigreeAliasChange}
           onClose={() => setPedigreeAliasOpen(false)}
         />
@@ -5249,13 +5317,14 @@ function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, 
    ============================================================ */
 /* 別名候補(同じ個体IDで馬名が違うレコード)の一覧・登録・解除。
    登録できるのは利用者が選んだ候補だけ。正式な馬名と親子リンクは変更しない。 */
-function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
+function PedigreeAliasModal({ pedigreeDB, horses, onApply, onClose }) {
   const [tab, setTab] = useState("cand"); // cand | reg
   const [picked, setPicked] = useState(() => new Set());
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
-  const cands = useMemo(() => listAliasCandidates(pedigreeDB), [pedigreeDB]);
+  const candInfo = useMemo(() => listAllAliasCandidates(pedigreeDB, horses), [pedigreeDB, horses]);
+  const cands = candInfo.rows;
   const regs = useMemo(() => listRegisteredAliases(pedigreeDB), [pedigreeDB]);
   const rows = tab === "cand" ? cands : regs;
   const rowId = (r) => `${r.key}\u0001${tab === "cand" ? r.candidate : r.alias}`;
@@ -5270,7 +5339,7 @@ function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
   const run = async () => {
     setBusy(true);
     const kind = tab === "cand" ? "register" : "unregister";
-    const picks = pickedRows.map((r) => (tab === "cand" ? { key: r.key, candidate: r.candidate } : { key: r.key, alias: r.alias }));
+    const picks = pickedRows.map((r) => (tab === "cand" ? { key: r.key, candidate: r.candidate, direct: !r.stored } : { key: r.key, alias: r.alias }));
     try {
       const r = await onApply(kind, picks);
       if (r.ok) {
@@ -5300,7 +5369,7 @@ function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
           </div>
           <p className="text-[11px] leading-relaxed mt-2" style={{ color: C.textDim }}>
             {tab === "cand"
-              ? "同じ個体IDで馬名が違うレコードです。選んで「同一馬として登録」すると、CSV側の馬名が別名になります(正式な馬名は変わりません)。登録するまで、血統の参照・検索には使いません。"
+              ? "同じ個体IDで馬名が違う候補です(取り込みCSVの馬名、および馬データの馬名と血統DBの馬名が食い違うもの)。選んで「同一馬として登録」すると、その馬名が別名になります(正式な馬名は変わりません)。登録するまで、血統の参照・検索には使いません。"
               : "登録済みの別名です。血統の馬名の照合・検索で、正式名と同じ馬として扱われます。解除すると候補に戻ります。"}
           </p>
           <div className="flex items-center justify-between mt-2 mb-1">
@@ -5315,6 +5384,11 @@ function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
           )}
         </div>
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-1" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          {tab === "cand" && candInfo.noIdCount > 0 && (
+            <div className="text-[11px] leading-relaxed px-1 pb-2" style={{ color: C.textDim }}>
+              ほか{candInfo.noIdCount}件は、血統DB側が個体IDのない旧レコードのため、ここでは登録できません(別名は個体IDのある記録にだけ付けます)。
+            </div>
+          )}
           {rows.length === 0 ? (
             <div className="text-center py-10 text-sm" style={{ color: C.textDim }}>{tab === "cand" ? "別名候補はありません" : "登録済みの別名はありません"}</div>
           ) : (
@@ -5330,7 +5404,8 @@ function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
                     <span className="min-w-0 text-xs">
                       <span className="block" style={{ color: C.textDim }}>個体ID: {r.id}</span>
                       <span className="block text-sm" style={{ color: C.text }}>正式名: {r.name}</span>
-                      <span className="block text-sm" style={{ color: C.gold }}>{tab === "cand" ? "CSV側: " : "別名: "}{tab === "cand" ? r.candidate : r.alias}</span>
+                      <span className="block text-sm" style={{ color: C.gold }}>{tab === "cand" ? (r.fromHorseData ? "馬データ側: " : "CSV側: ") : "別名: "}{tab === "cand" ? r.candidate : r.alias}</span>
+                      {tab === "cand" && r.fromHorseData && r.horseCount > 0 && <span className="block mt-0.5" style={{ color: C.textDim }}>馬データと不一致: {r.horseCount}頭({r.sampleHorses.join("・")}{r.horseCount > r.sampleHorses.length ? "ほか" : ""})</span>}
                       {r.blocked && <span className="block mt-0.5" style={{ color: C.danger }}>別の個体ID({r.conflictWith.map((x) => x.name).join("・")})の馬名と同じため、別の馬の可能性があります。登録できません。</span>}
                     </span>
                   </button>
@@ -5362,8 +5437,8 @@ function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
   );
 }
 
-function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap, pedigreeDB, onOpenAlias, onClose }) {
-  const aliasPending = useMemo(() => listAliasCandidates(pedigreeDB).length, [pedigreeDB]);
+function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap, pedigreeDB, horses, onOpenAlias, onClose }) {
+  const aliasPending = useMemo(() => listAllAliasCandidates(pedigreeDB, horses).rows.length, [pedigreeDB, horses]);
   return (
     <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
       <div
