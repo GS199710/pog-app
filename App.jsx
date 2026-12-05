@@ -604,6 +604,23 @@ async function ensurePedigreePreV2Snapshot() {
     return { ok: false, error: (e && e.message) || String(e) };
   }
 }
+// 別名を初めて登録・解除する直前の血統DBを、固定の退避へ1回だけ残す(端末内のみ・同期対象外)。
+const PEDIGREE_PRE_ALIAS_BAK_KEY = "bak-v1:pedigree-pre-alias";
+async function ensurePedigreePreAliasSnapshot() {
+  if (!_storageWritesEnabled) return { ok: false, error: "locked" };
+  try {
+    const ex = await window.storage.getStrict(PEDIGREE_PRE_ALIAS_BAK_KEY, false);
+    if (ex.found) return { ok: true, existed: true };
+    const cur = await window.storage.getStrict(PEDIGREE_STORAGE_KEY, false);
+    const rec = JSON.stringify({ v: 1, savedAt: Date.now(), sourceKey: PEDIGREE_STORAGE_KEY, empty: !cur.found, raw: cur.found ? cur.value : null });
+    await window.storage.set(PEDIGREE_PRE_ALIAS_BAK_KEY, rec, false);
+    const back = await window.storage.getStrict(PEDIGREE_PRE_ALIAS_BAK_KEY, false);
+    if (!back.found || back.value !== rec) return { ok: false, error: "verify" };
+    return { ok: true, created: true };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+}
 // 矛盾・要確認の一覧に追記するときの重複判定用の署名(従来の署名と互換。ID付きの項目だけ末尾に情報を足す)
 function pedigreeConflictSignature(c) {
   if (c && c.kind === "review") return `review|${c.id || ""}|${c.reason}|${c.existingName || ""}|${c.incomingName || ""}|${c.name || ""}`;
@@ -658,6 +675,36 @@ function poginfoBloodUrl(horse, generations = 7) {
 
 // 同名のID付きレコードの索引(馬名キー → [idキー…])。保存せず、読み込んだDBから都度作る。
 const _pedigreeIndexCache = new WeakMap();
+/* ------------------------------------------------------------
+   別名(同じ個体IDで馬名が違うときの、利用者が明示的に登録した別の馬名)
+   ------------------------------------------------------------
+   ID付きレコードの任意項目:
+     aliases         : 登録済みの別名(馬名の照合・検索に使う)
+     aliasCandidates : 取り込み時に見つかった「CSV側の別の馬名」(まだ使わない。利用者が登録するまで無効)
+   正式な馬名(name)は変更しない。親子リンク(sireKey/damKey)も書き換えない。
+   ------------------------------------------------------------ */
+function pedigreeAliasList(rec) {
+  return rec && Array.isArray(rec.aliases) ? rec.aliases.filter((a) => typeof a === "string" && a.trim()) : [];
+}
+function pedigreeAliasCandidateList(rec) {
+  return rec && Array.isArray(rec.aliasCandidates) ? rec.aliasCandidates.filter((a) => typeof a === "string" && a.trim()) : [];
+}
+// 記録の「同じ馬とみなす馬名キー」= 正式名 + 登録済みの別名(候補は含めない)
+function pedigreeRecordNameKeys(rec) {
+  const set = new Set();
+  if (!rec) return set;
+  if (rec.name) { const k = pedigreeKey(rec.name); if (k) set.add(k); }
+  pedigreeAliasList(rec).forEach((a) => { const k = pedigreeKey(a); if (k) set.add(k); });
+  return set;
+}
+// 参照(ref)の馬名が、馬名nameと同じ馬を指すか。IDリンクなら登録済みの別名も同じ馬とみなす。
+function pedigreeRefMatchesName(horses, ref, name) {
+  if (!ref || !name) return false;
+  const nk = pedigreeKey(name);
+  if (ref.name && pedigreeKey(ref.name) === nk) return true;
+  return isPedigreeIdKey(ref.key) && pedigreeRecordNameKeys(horses[ref.key]).has(nk);
+}
+
 function getPedigreeIndex(db) {
   const horses = db && db.horses;
   if (!horses) return { byName: new Map() };
@@ -666,10 +713,11 @@ function getPedigreeIndex(db) {
   const byName = new Map();
   Object.keys(horses).forEach((key) => {
     if (!isPedigreeIdKey(key)) return;
-    const nk = pedigreeKey(horses[key] && horses[key].name);
-    if (!nk) return;
-    const list = byName.get(nk);
-    if (list) list.push(key); else byName.set(nk, [key]);
+    // 正式名と登録済みの別名で、同じIDレコードを引けるようにする(候補は使わない)
+    pedigreeRecordNameKeys(horses[key]).forEach((nk) => {
+      const list = byName.get(nk);
+      if (list) list.push(key); else byName.set(nk, [key]);
+    });
   });
   idx = { byName };
   _pedigreeIndexCache.set(horses, idx);
@@ -709,7 +757,7 @@ function pedigreeParentIdLink(horses, rec, slot) {
   if (cur) {
     if (isPedigreeIdKey(cur)) return null;
     const curName = (horses[cur] && horses[cur].name) || cur;
-    if (!target.name || pedigreeKey(target.name) !== pedigreeKey(curName)) return null;
+    if (!target.name || !pedigreeRecordNameKeys(target).has(pedigreeKey(curName))) return null;
   }
   return idKey;
 }
@@ -789,7 +837,7 @@ function pedigreeRootRefs(root, horses) {
     const link = pedigreeEffectiveLink(horses, rootRec, slot); // 親IDで解決できればIDリンク
     if (link) {
       const ref = pedigreeLinkRef(horses, link);
-      if (ref && ref.name && pedigreeKey(ref.name) === pedigreeKey(name)) return ref;
+      if (ref && ref.name && pedigreeRefMatchesName(horses, ref, name)) return ref;
     }
     return pedigreeNameRef(name);
   };
@@ -797,9 +845,10 @@ function pedigreeRootRefs(root, horses) {
 }
 // 第1世代の母の「父」: CSVの母父(馬データ)を優先する(従来どおり)。
 // 解決済みの父が同じ馬名ならそちら(IDリンク等)を使い、個体識別を保つ。
-function pedigreeDamSireRef(root, resolvedSire) {
+function pedigreeDamSireRef(root, resolvedSire, horses) {
   if (!root || !root.damSire) return null;
-  if (resolvedSire && resolvedSire.name && pedigreeKey(resolvedSire.name) === pedigreeKey(root.damSire)) return resolvedSire;
+  if (resolvedSire && resolvedSire.name && (pedigreeKey(resolvedSire.name) === pedigreeKey(root.damSire)
+    || (horses && pedigreeRefMatchesName(horses, resolvedSire, root.damSire)))) return resolvedSire;
   return pedigreeNameRef(root.damSire);
 }
 
@@ -909,14 +958,29 @@ function mergeIdRowInPlace(horses, row) {
   }
   const rec = existing ? { ...existing } : { name, id, sireKey: null, damKey: null };
   let changed = !existing;
+  let candChanged = false; // 別名候補だけが増えた(正式な馬名・リンクは変わらない)
+  let candAdded = 0;
+  // CSV側の別の馬名を、別名「候補」として記録に残す(解決・検索にはまだ使わない)。重複・同名は追加しない。
+  const addCandidate = (target, candName) => {
+    const n = (candName || "").toString().trim();
+    const ck = pedigreeKey(n);
+    if (!ck) return false;
+    if (pedigreeRecordNameKeys(target).has(ck)) return false;
+    const list = pedigreeAliasCandidateList(target);
+    if (list.some((x) => pedigreeKey(x) === ck)) return false;
+    target.aliasCandidates = [...list, n];
+    return true;
+  };
   if (existing) {
     if (!existing.name && name) { rec.name = name; changed = true; }
-    else if (name && pedigreeKey(existing.name) !== pedigreeKey(name)) {
+    else if (name && !pedigreeRecordNameKeys(existing).has(pedigreeKey(name))) {
       review("同じIDで馬名が異なります(既存の馬名を維持しました)", { existingName: existing.name, incomingName: name });
+      if (addCandidate(rec, name)) { candChanged = true; candAdded += 1; }
     }
     if (!existing.id) { rec.id = id; changed = true; }
   }
   const stubs = {};
+  const parentMentions = []; // 親IDで参照された記録に対する、CSV側の親の馬名
 
   ["sire", "dam"].forEach((slot) => {
     const pid = normalizePedigreeId(row[slot + "Id"]);
@@ -930,6 +994,7 @@ function mergeIdRowInPlace(horses, row) {
       if (w) review(w);
     }
     const incomingKey = pid ? pedigreeIdKey(pid) : pedigreeKey(pname);
+    if (pid && pname) parentMentions.push({ k: incomingKey, n: pname });
     const curLink = rec[linkField];
     if (!curLink) {
       rec[linkField] = incomingKey;
@@ -942,7 +1007,8 @@ function mergeIdRowInPlace(horses, row) {
     }
     const target = horses[curLink];
     const curName = (target && target.name) || (isPedigreeIdKey(curLink) ? "" : curLink);
-    const sameName = !!pname && !!curName && pedigreeKey(curName) === pedigreeKey(pname);
+    const sameName = !!pname && ((!!curName && pedigreeKey(curName) === pedigreeKey(pname))
+      || (!!target && pedigreeRecordNameKeys(target).has(pedigreeKey(pname)))); // 登録済みの別名も同じ馬とみなす
     if (pid) {
       if (curLink === incomingKey) {
         if (!rec[idField]) { rec[idField] = pid; changed = true; }
@@ -964,8 +1030,16 @@ function mergeIdRowInPlace(horses, row) {
 
   let created = existing ? 0 : 1;
   Object.keys(stubs).forEach((k) => { horses[k] = stubs[k]; if (isPedigreeIdKey(k)) created += 1; });
-  if (changed) horses[key] = rec;
-  return { outcome: !existing ? "new" : (changed ? "filled" : "unchanged"), created, conflicts, reviews };
+  // 親IDで参照された既存のIDレコードと馬名が違えば、その別名候補にする(既存の馬名・リンクは変えない)
+  parentMentions.forEach(({ k, n }) => {
+    if (k === key) { if (addCandidate(rec, n)) { candChanged = true; candAdded += 1; } return; }
+    const tgt = horses[k];
+    if (!tgt || !isPedigreeIdKey(k)) return;
+    const copy = { ...tgt };
+    if (addCandidate(copy, n)) { horses[k] = copy; candAdded += 1; }
+  });
+  if (changed || candChanged) horses[key] = rec;
+  return { outcome: !existing ? "new" : (changed ? "filled" : "unchanged"), created, conflicts, reviews, aliasCandidatesAdded: candAdded };
 }
 
 /* ------------------------------------------------------------
@@ -985,6 +1059,7 @@ function importPedigreeCsvRows(rows, db) {
   let idUnchangedCount = 0;
   let idSkippedCount = 0;
   let idRowCount = 0;
+  let aliasCandidateCount = 0; // 今回の取り込みで新しく残した別名候補
   const allConflicts = [];
   const reviews = [];
 
@@ -1002,6 +1077,7 @@ function importPedigreeCsvRows(rows, db) {
         damId: row["母ID"], damName: dam,
       });
       idNewCount += r.created; // 新しく作ったIDレコード(親IDのスタブを含む)
+      aliasCandidateCount += r.aliasCandidatesAdded || 0;
       if (r.outcome === "filled") idFilledCount += 1;
       else if (r.outcome === "unchanged") idUnchangedCount += 1;
       else if (r.outcome === "skipped") idSkippedCount += 1;
@@ -1028,8 +1104,99 @@ function importPedigreeCsvRows(rows, db) {
   if ((idNewCount > 0 || idFilledCount > 0) && (db.version || 1) < PEDIGREE_DB_VERSION) next.version = PEDIGREE_DB_VERSION;
   return {
     db: next, newCount, updatedCount, unchangedCount, incompleteCount, conflicts: allConflicts,
-    idRowCount, idNewCount, idFilledCount, idUnchangedCount, idSkippedCount, reviews,
+    idRowCount, idNewCount, idFilledCount, idUnchangedCount, idSkippedCount, reviews, aliasCandidateCount,
   };
+}
+
+/* ------------------------------------------------------------
+   別名の一覧・登録・解除(純粋関数。渡したdbは変更せず、新しいdbを返す)
+   - 登録できるのは、利用者が選んだ「別名候補」だけ。登録すると候補から別名(aliases)へ移る。
+   - 同一馬の判定は個体ID(レコード)基準。正式な馬名・親子リンクは変更しない。
+   - 候補の馬名が「別の個体ID」の正式名・別名と同じ場合は、別の馬の可能性があるため登録しない(blocked)。
+   ------------------------------------------------------------ */
+function pedigreeNameOwners(horses) {
+  const owner = new Map(); // 馬名キー → [idキー]
+  Object.keys(horses).forEach((k) => {
+    if (!isPedigreeIdKey(k)) return;
+    pedigreeRecordNameKeys(horses[k]).forEach((nk) => {
+      const l = owner.get(nk);
+      if (l) l.push(k); else owner.set(nk, [k]);
+    });
+  });
+  return owner;
+}
+function listAliasCandidates(db) {
+  const horses = (db && db.horses) || {};
+  const owner = pedigreeNameOwners(horses);
+  const out = [];
+  Object.keys(horses).forEach((k) => {
+    if (!isPedigreeIdKey(k)) return;
+    const rec = horses[k];
+    const own = pedigreeRecordNameKeys(rec);
+    pedigreeAliasCandidateList(rec).forEach((c) => {
+      const ck = pedigreeKey(c);
+      if (!ck || own.has(ck)) return;
+      const others = (owner.get(ck) || []).filter((x) => x !== k);
+      out.push({ key: k, id: rec.id || k.slice(PEDIGREE_ID_PREFIX.length), name: rec.name || "", candidate: c,
+        blocked: others.length > 0, conflictWith: others.map((x) => ({ key: x, name: (horses[x] && horses[x].name) || "" })) });
+    });
+  });
+  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return out;
+}
+function listRegisteredAliases(db) {
+  const horses = (db && db.horses) || {};
+  const out = [];
+  Object.keys(horses).forEach((k) => {
+    if (!isPedigreeIdKey(k)) return;
+    const rec = horses[k];
+    pedigreeAliasList(rec).forEach((a) => out.push({ key: k, id: rec.id || k.slice(PEDIGREE_ID_PREFIX.length), name: rec.name || "", alias: a }));
+  });
+  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return out;
+}
+// picks: [{key, candidate}]。戻り値: {db, registered, skipped:[{key, candidate, reason}]}
+function registerAliases(db, picks) {
+  const horses = { ...((db && db.horses) || {}) };
+  const owner = pedigreeNameOwners(horses);
+  let registered = 0;
+  const skipped = [];
+  (picks || []).forEach(({ key, candidate }) => {
+    const rec = horses[key];
+    const ck = pedigreeKey(candidate);
+    if (!rec || !isPedigreeIdKey(key) || !ck) { skipped.push({ key, candidate, reason: "対象の記録がありません" }); return; }
+    const cands = pedigreeAliasCandidateList(rec);
+    if (!cands.some((x) => pedigreeKey(x) === ck)) { skipped.push({ key, candidate, reason: "別名候補ではありません" }); return; }
+    if ((owner.get(ck) || []).some((x) => x !== key)) { skipped.push({ key, candidate, reason: "別の個体IDの馬名と同じです" }); return; }
+    const aliases = pedigreeAliasList(rec);
+    const next = { ...rec, aliasCandidates: cands.filter((x) => pedigreeKey(x) !== ck) };
+    if (!aliases.some((x) => pedigreeKey(x) === ck) && ck !== pedigreeKey(rec.name)) next.aliases = [...aliases, cands.find((x) => pedigreeKey(x) === ck)];
+    if (next.aliasCandidates.length === 0) delete next.aliasCandidates;
+    horses[key] = next;
+    const l = owner.get(ck); if (l) { if (!l.includes(key)) l.push(key); } else owner.set(ck, [key]);
+    registered += 1;
+  });
+  return { db: { ...db, horses }, registered, skipped };
+}
+// picks: [{key, alias}]。解除した別名は候補に戻す(あとで再登録できる)。
+function unregisterAliases(db, picks) {
+  const horses = { ...((db && db.horses) || {}) };
+  let removed = 0;
+  (picks || []).forEach(({ key, alias }) => {
+    const rec = horses[key];
+    const ak = pedigreeKey(alias);
+    if (!rec || !ak) return;
+    const aliases = pedigreeAliasList(rec);
+    const hit = aliases.find((x) => pedigreeKey(x) === ak);
+    if (!hit) return;
+    const next = { ...rec, aliases: aliases.filter((x) => pedigreeKey(x) !== ak) };
+    if (next.aliases.length === 0) delete next.aliases;
+    const cands = pedigreeAliasCandidateList(rec);
+    if (!cands.some((x) => pedigreeKey(x) === ak)) next.aliasCandidates = [...cands, hit];
+    horses[key] = next;
+    removed += 1;
+  });
+  return { db: { ...db, horses }, removed };
 }
 
 // 現在は7代を基本とする。将来10代に拡張する場合はこの値を変更するだけでよい
@@ -1077,7 +1244,7 @@ function buildAncestorTree(root, pedigreeDB, maxGeneration = PEDIGREE_MAX_GENERA
     // 世代2の「母の父(母父)」はrootが既に持っている情報を優先して使う
     // (CSVの母父列由来。pedigreeDBに無くても辿れるようにするため)。
     const isDamOfRoot = generation === 1 && path[0] === PEDIGREE_SIDE.DAM;
-    const sireRef = (isDamOfRoot && pedigreeDamSireRef(root, res.sire)) || res.sire;
+    const sireRef = (isDamOfRoot && pedigreeDamSireRef(root, res.sire, horses)) || res.sire;
 
     visit(sireRef, generation + 1, [...path, PEDIGREE_SIDE.SIRE]);
     visit(res.dam, generation + 1, [...path, PEDIGREE_SIDE.DAM]);
@@ -1097,7 +1264,10 @@ function findAncestorNodes(root, ancestorName, pedigreeDB, maxGeneration = PEDIG
   const targetKey = pedigreeKey(ancestorName);
   if (!targetKey) return [];
   // 馬名での検索なので、同名の別ID馬もすべて拾う(個体の識別はnode.keyで行う)
-  return buildAncestorTree(root, pedigreeDB, maxGeneration).filter((n) => n.nameKey === targetKey);
+  // 登録済みの別名でも同じ馬(同じ個体ID)として拾う。表示名は正式名のまま。
+  const horses = (pedigreeDB && pedigreeDB.horses) || {};
+  return buildAncestorTree(root, pedigreeDB, maxGeneration).filter((n) => n.nameKey === targetKey
+    || (isPedigreeIdKey(n.key) && pedigreeRecordNameKeys(horses[n.key]).has(targetKey)));
 }
 
 // ノードが「父系(root自身の父からずっと父方だけを辿った経路)」上にあるか。
@@ -1164,7 +1334,7 @@ function damLineRangeLabel(rangeId) {
 const _damLineOptionsCache = new WeakMap();
 function getDamLineOptions(db) {
   const horses = db && db.horses;
-  if (!horses) return { items: [], specs: new Map() };
+  if (!horses) return { items: [], specs: new Map(), matchText: new Map() };
   const cached = _damLineOptionsCache.get(horses);
   if (cached) return cached;
   const byName = new Map(); // 馬名キー → {name, ids:[idキー], legacy}
@@ -1178,14 +1348,27 @@ function getDamLineOptions(db) {
     if (isPedigreeIdKey(key)) e.ids.push(key); else e.legacy = true;
   });
   const specs = new Map();
+  const matchText = new Map(); // 表示名 → 検索用の別名テキスト(登録済みの別名でも同じ馬を探せるように)
+  const aliasesOf = (k) => pedigreeAliasList(horses[k]);
   byName.forEach((e, nk) => {
-    if (e.ids.length <= 1) { specs.set(e.name, { t: "name", nk }); return; }
-    e.ids.forEach((k) => specs.set(`${e.name}（${k.slice(PEDIGREE_ID_PREFIX.length)}）`, { t: "id", key: k }));
+    if (e.ids.length <= 1) {
+      // 登録済みの別名も同じ馬(同じ個体ID)として数える
+      const al = e.ids.length === 1 ? aliasesOf(e.ids[0]) : [];
+      const nks = [nk, ...al.map((a) => pedigreeKey(a)).filter((x) => x && x !== nk)];
+      specs.set(e.name, { t: "name", nk, nks });
+      if (al.length) matchText.set(e.name, al.join(" "));
+      return;
+    }
+    e.ids.forEach((k) => {
+      const label = `${e.name}（${k.slice(PEDIGREE_ID_PREFIX.length)}）`;
+      specs.set(label, { t: "id", key: k });
+      const al = aliasesOf(k); if (al.length) matchText.set(label, al.join(" "));
+    });
     if (e.legacy) specs.set(`${e.name}（IDなし）`, { t: "legacy", nk });
   });
   const collator = new Intl.Collator("ja");
   const items = Array.from(specs.keys()).sort((a, b) => collator.compare(a, b));
-  const out = { items, specs };
+  const out = { items, specs, matchText };
   _damLineOptionsCache.set(horses, out);
   return out;
 }
@@ -1197,9 +1380,10 @@ function countDamLineAncestors(root, db, specs) {
   const byNk = new Map(), byKey = new Map(), byLegacy = new Map();
   specs.forEach((sp, i) => {
     const m = sp.t === "name" ? byNk : sp.t === "id" ? byKey : byLegacy;
-    const k = sp.t === "id" ? sp.key : sp.nk;
-    const l = m.get(k);
-    if (l) l.push(i); else m.set(k, [i]);
+    (sp.t === "name" ? (sp.nks || [sp.nk]) : [sp.t === "id" ? sp.key : sp.nk]).forEach((k) => {
+      const l = m.get(k);
+      if (l) l.push(i); else m.set(k, [i]);
+    });
   });
   buildAncestorTree(root, db, PEDIGREE_MAX_GENERATION, PEDIGREE_SIDE.DAM).forEach((n) => {
     if (n.path[0] !== PEDIGREE_SIDE.DAM) return;
@@ -1284,7 +1468,7 @@ function scanPedigreeGaps(root, pedigreeDB, maxGeneration = PEDIGREE_MAX_GENERAT
     if (generation >= maxGeneration) return;
 
     const isDamOfRoot = generation === 1 && path[0] === "d";
-    const sireRef = (isDamOfRoot && pedigreeDamSireRef(root, res.sire)) || res.sire;
+    const sireRef = (isDamOfRoot && pedigreeDamSireRef(root, res.sire, horses)) || res.sire;
     const sireName = sireRef ? sireRef.name : null;
     const damName = res.dam ? res.dam.name : null;
 
@@ -1339,11 +1523,12 @@ function classifyPedigreeGap(horse, pedigreeDB) {
 
   const mismatches = [];
   // リンク先の馬名キー(IDリンクで名前が不明なら比較しない=null)
-  const linkNameKey = (link) => {
+  // リンク先の「同じ馬とみなす馬名キー」の集合(正式名+登録済み別名)。名前が不明なら比較しない=null
+  const linkNameKeys = (link) => {
     if (!link) return null;
-    const n = horses[link] && horses[link].name;
-    if (n) return pedigreeKey(n);
-    return isPedigreeIdKey(link) ? null : link;
+    const rec = horses[link];
+    if (rec && rec.name) return pedigreeRecordNameKeys(rec);
+    return isPedigreeIdKey(link) ? null : new Set([link]);
   };
   const linkName = (link) => (horses[link] && horses[link].name) || "名前不明";
 
@@ -1353,8 +1538,8 @@ function classifyPedigreeGap(horse, pedigreeDB) {
   if (hasDam && horse.damSire && startRefs.dam) {
     const dres = resolvePedigreeSlots(horses, index, startRefs.dam);
     if (dres.sireLink && dres.sireSrc !== "candidate") {
-      const k = linkNameKey(dres.sireLink);
-      if (k && pedigreeKey(horse.damSire) !== k) {
+      const ks = linkNameKeys(dres.sireLink);
+      if (ks && !ks.has(pedigreeKey(horse.damSire))) {
         mismatches.push(`母父がCSV「${horse.damSire}」と血統DB「${linkName(dres.sireLink)}」で不一致`);
       }
     }
@@ -1365,12 +1550,12 @@ function classifyPedigreeGap(horse, pedigreeDB) {
   const own = startRefs.rootRec || ((horse.name && !horse.nameIsPlaceholder) ? horses[pedigreeKey(horse.name)] : null);
   if (own) {
     if (own.sireKey && hasSire) {
-      const k = linkNameKey(own.sireKey);
-      if (k && k !== pedigreeKey(horse.sire)) mismatches.push(`父が馬データ「${horse.sire}」と血統DB「${linkName(own.sireKey)}」で不一致`);
+      const ks = linkNameKeys(own.sireKey);
+      if (ks && !ks.has(pedigreeKey(horse.sire))) mismatches.push(`父が馬データ「${horse.sire}」と血統DB「${linkName(own.sireKey)}」で不一致`);
     }
     if (own.damKey && hasDam) {
-      const k = linkNameKey(own.damKey);
-      if (k && k !== pedigreeKey(horse.dam)) mismatches.push(`母が馬データ「${horse.dam}」と血統DB「${linkName(own.damKey)}」で不一致`);
+      const ks = linkNameKeys(own.damKey);
+      if (ks && !ks.has(pedigreeKey(horse.dam))) mismatches.push(`母が馬データ「${horse.dam}」と血統DB「${linkName(own.damKey)}」で不一致`);
     }
   }
   if (mismatches.length > 0) {
@@ -2773,6 +2958,7 @@ export default function App() {
   const [rankingModalOpen, setRankingModalOpen] = useState(false);
   const [noteListOpen, setNoteListOpen] = useState(false);
   const [pedigreeGapOpen, setPedigreeGapOpen] = useState(false); // 血統不足チェック
+  const [pedigreeAliasOpen, setPedigreeAliasOpen] = useState(false); // 別名候補(同じ個体IDで馬名が違う馬)
 
   // データのエクスポート・バックアップ(STEP7)
   const [backupModalOpen, setBackupModalOpen] = useState(false);
@@ -3146,6 +3332,7 @@ export default function App() {
         idFilledCount: result.idFilledCount,
         idUnchangedCount: result.idUnchangedCount,
         idSkippedCount: result.idSkippedCount,
+        aliasCandidateCount: result.aliasCandidateCount,
         rolledBack,
         saved: verifiedOk,
         diag,
@@ -3159,6 +3346,49 @@ export default function App() {
     } finally {
       setPedigreeImporting(false);
     }
+  };
+
+  // 別名の登録・解除。保存直前に血統DBを厳密に読み直して適用し、固定の退避を作り、
+  // 保存後に読み戻して照合する。失敗したら保存前の内容へ戻す(正式な馬名・リンクは変更しない)。
+  const applyPedigreeAliasChange = async (kind, picks) => {
+    let currentDb;
+    try {
+      currentDb = await loadPedigreeDBStrict();
+    } catch (e) {
+      console.error("[pog-debug] 血統データの読み込みに失敗(別名の変更を中止)", e);
+      return { ok: false, message: "既存の血統データを読み込めないため、中止しました(データは変更していません)" };
+    }
+    const res = kind === "register" ? registerAliases(currentDb, picks) : unregisterAliases(currentDb, picks);
+    const count = kind === "register" ? res.registered : res.removed;
+    if (count === 0) {
+      return { ok: false, message: "変更できる項目がありませんでした(データは変更していません)" };
+    }
+    const snap = await ensurePedigreePreAliasSnapshot();
+    if (!snap.ok) {
+      console.error("[pog-debug] 別名変更前の退避に失敗(中止)", snap);
+      return { ok: false, message: "変更前の退避を作れなかったため、中止しました(データは変更していません)" };
+    }
+    let prevRaw = null;
+    try { prevRaw = await window.storage.getStrict(PEDIGREE_STORAGE_KEY, false); } catch (e) { prevRaw = null; }
+    const dbSaveOk = await savePedigreeDB(res.db, { forceBackup: true });
+    let verified = false;
+    if (dbSaveOk) {
+      const verifyDb = await loadPedigreeDB();
+      verified = JSON.stringify(verifyDb) === JSON.stringify(res.db);
+    }
+    if (!verified) {
+      let restored = false;
+      try {
+        if (dbSaveOk && prevRaw) {
+          if (prevRaw.found) await window.storage.set(PEDIGREE_STORAGE_KEY, prevRaw.value, false);
+          else await window.storage.delete(PEDIGREE_STORAGE_KEY, false);
+          restored = true;
+        }
+      } catch (e) { restored = false; }
+      return { ok: false, message: dbSaveOk ? (restored ? "保存を確認できなかったため、元の血統データへ戻しました" : "保存を確認できず、元へ自動で戻せませんでした。血統データを確認してください") : "保存に失敗しました(血統データは変更されていません)" };
+    }
+    setPedigreeDB(res.db);
+    return { ok: true, count, skipped: res.skipped || [] };
   };
 
   // バックアップJSONを選んだ時点ではまだ画面に反映しない。内容を検証し、
@@ -4053,6 +4283,7 @@ export default function App() {
           onClose={() => setDamLineModalOpen(false)}
           hideSelectAll
           maxVisible={300}
+          matchText={(t) => getDamLineOptions(pedigreeDB).matchText.get(t)}
         />
       )}
 
@@ -4067,6 +4298,7 @@ export default function App() {
           onClose={() => setCandidateDamLineModalOpen(false)}
           hideSelectAll
           maxVisible={300}
+          matchText={(t) => getDamLineOptions(pedigreeDB).matchText.get(t)}
         />
       )}
 
@@ -4141,6 +4373,8 @@ export default function App() {
           result={pedigreeImportResult}
           onPickFile={() => pedigreeFileInputRef.current?.click()}
           onOpenPedigreeGap={() => setPedigreeGapOpen(true)}
+          pedigreeDB={pedigreeDB}
+          onOpenAlias={() => setPedigreeAliasOpen(true)}
           onClose={() => setPedigreeImportOpen(false)}
         />
       )}
@@ -4194,6 +4428,14 @@ export default function App() {
           pedigreeDB={pedigreeDB}
           onOpen={(h) => setSelected(h)}
           onClose={() => setPedigreeGapOpen(false)}
+        />
+      )}
+
+      {pedigreeAliasOpen && (
+        <PedigreeAliasModal
+          pedigreeDB={pedigreeDB}
+          onApply={applyPedigreeAliasChange}
+          onClose={() => setPedigreeAliasOpen(false)}
         />
       )}
 
@@ -4854,14 +5096,14 @@ function DamLineFilterRow({ selected, onOpen, range, onRangeChange }) {
   );
 }
 
-function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, onClose, displayName, notFoundText, specialItems, hideSearch, selectAllVisible, hideSelectAll, maxVisible }) {
+function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, onClose, displayName, notFoundText, specialItems, hideSearch, selectAllVisible, hideSelectAll, maxVisible, matchText }) {
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState(selected);
   const toLabel = displayName || ((x) => x);
   const isSpecial = (t) => !!specialItems && specialItems.includes(t);
 
   const visible = useMemo(
-    () => (query ? items.filter((t) => toLabel(t).includes(query)) : items),
+    () => (query ? items.filter((t) => toLabel(t).includes(query) || (matchText ? (matchText(t) || "").includes(query) : false)) : items),
     [items, query]
   );
 
@@ -5005,7 +5247,123 @@ function NameFilterModal({ title, searchPlaceholder, items, selected, onChange, 
    POG馬データのインポートとは完全に独立した画面。ここで扱うのは
    pedigree-v1(全年度共通)のみで、horses-v1:<年度>等には触れない。
    ============================================================ */
-function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap, onClose }) {
+/* 別名候補(同じ個体IDで馬名が違うレコード)の一覧・登録・解除。
+   登録できるのは利用者が選んだ候補だけ。正式な馬名と親子リンクは変更しない。 */
+function PedigreeAliasModal({ pedigreeDB, onApply, onClose }) {
+  const [tab, setTab] = useState("cand"); // cand | reg
+  const [picked, setPicked] = useState(() => new Set());
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const cands = useMemo(() => listAliasCandidates(pedigreeDB), [pedigreeDB]);
+  const regs = useMemo(() => listRegisteredAliases(pedigreeDB), [pedigreeDB]);
+  const rows = tab === "cand" ? cands : regs;
+  const rowId = (r) => `${r.key}\u0001${tab === "cand" ? r.candidate : r.alias}`;
+  const selectable = rows.filter((r) => !r.blocked);
+  const pickedRows = rows.filter((r) => picked.has(rowId(r)) && !r.blocked);
+  const switchTab = (t) => { setTab(t); setPicked(new Set()); setConfirm(false); setMsg(null); };
+  const toggle = (r) => {
+    if (r.blocked) return;
+    const id = rowId(r);
+    setPicked((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  };
+  const run = async () => {
+    setBusy(true);
+    const kind = tab === "cand" ? "register" : "unregister";
+    const picks = pickedRows.map((r) => (tab === "cand" ? { key: r.key, candidate: r.candidate } : { key: r.key, alias: r.alias }));
+    try {
+      const r = await onApply(kind, picks);
+      if (r.ok) {
+        setMsg({ ok: true, text: kind === "register" ? `${r.count}件を同一馬として登録しました(保存を確認しました)` : `${r.count}件の別名を解除しました(候補に戻しました。保存を確認しました)` });
+        setPicked(new Set());
+      } else {
+        setMsg({ ok: false, text: r.message });
+      }
+    } finally {
+      setBusy(false);
+      setConfirm(false);
+    }
+  };
+  return (
+    <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
+      <div className="w-full sm:max-w-md flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface, border: `1px solid ${C.border}`, maxHeight: "92%", height: "92%" }} onClick={(e) => e.stopPropagation()}>
+        <div className="shrink-0 flex items-center justify-between px-4" style={{ background: C.surfaceRaised, borderBottom: `1px solid ${C.border}`, paddingTop: "max(12px, env(safe-area-inset-top))", paddingBottom: 12 }}>
+          <div className="flex items-center gap-1.5"><Pencil size={15} color={C.gold} /><span className="text-sm font-bold">別名候補(同一馬の登録)</span></div>
+          <button onClick={onClose} style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center" aria-label="閉じる"><X size={20} color={C.textDim} /></button>
+        </div>
+        <div className="shrink-0 px-4 pt-3">
+          <div className="flex gap-2">
+            {[["cand", `候補 ${cands.length}`], ["reg", `登録済み ${regs.length}`]].map(([t, label]) => (
+              <button key={t} onClick={() => switchTab(t)} className="flex-1 py-2 rounded-lg text-xs font-semibold"
+                style={{ background: tab === t ? C.gold : "transparent", color: tab === t ? C.bg : C.textDim, border: `1px solid ${tab === t ? C.gold : C.border}` }}>{label}</button>
+            ))}
+          </div>
+          <p className="text-[11px] leading-relaxed mt-2" style={{ color: C.textDim }}>
+            {tab === "cand"
+              ? "同じ個体IDで馬名が違うレコードです。選んで「同一馬として登録」すると、CSV側の馬名が別名になります(正式な馬名は変わりません)。登録するまで、血統の参照・検索には使いません。"
+              : "登録済みの別名です。血統の馬名の照合・検索で、正式名と同じ馬として扱われます。解除すると候補に戻ります。"}
+          </p>
+          <div className="flex items-center justify-between mt-2 mb-1">
+            <span className="text-xs font-semibold" style={{ color: C.gold }}>{pickedRows.length}件選択中</span>
+            <div className="flex gap-3">
+              <button onClick={() => setPicked(new Set(selectable.map(rowId)))} className="text-xs font-semibold" style={{ color: C.text }}>すべて選択</button>
+              <button onClick={() => setPicked(new Set())} className="text-xs font-semibold" style={{ color: C.textDim }}>すべて解除</button>
+            </div>
+          </div>
+          {msg && (
+            <div className="px-3 py-2 rounded-lg text-xs mb-1" style={{ background: msg.ok ? `${C.gold}18` : `${C.danger}22`, border: `1px solid ${msg.ok ? C.goldSoft : C.danger}`, color: msg.ok ? C.gold : C.danger }}>{msg.text}</div>
+          )}
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-1" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          {rows.length === 0 ? (
+            <div className="text-center py-10 text-sm" style={{ color: C.textDim }}>{tab === "cand" ? "別名候補はありません" : "登録済みの別名はありません"}</div>
+          ) : (
+            <div className="space-y-1 pb-4">
+              {rows.slice(0, 300).map((r) => {
+                const id = rowId(r); const checked = picked.has(id);
+                return (
+                  <button key={id} onClick={() => toggle(r)} disabled={r.blocked} className="w-full flex items-start gap-3 px-3 py-2.5 rounded-lg text-left"
+                    style={{ background: checked ? C.surfaceRaised : "transparent", border: `1px solid ${checked ? C.gold : "transparent"}`, opacity: r.blocked ? 0.6 : 1 }}>
+                    <span className="flex items-center justify-center shrink-0 rounded mt-0.5" style={{ width: 18, height: 18, background: checked ? C.gold : "transparent", border: `1px solid ${checked ? C.gold : C.border}` }}>
+                      {checked && <span style={{ fontSize: 12, color: C.bg, fontWeight: 700, lineHeight: 1 }}>✓</span>}
+                    </span>
+                    <span className="min-w-0 text-xs">
+                      <span className="block" style={{ color: C.textDim }}>個体ID: {r.id}</span>
+                      <span className="block text-sm" style={{ color: C.text }}>正式名: {r.name}</span>
+                      <span className="block text-sm" style={{ color: C.gold }}>{tab === "cand" ? "CSV側: " : "別名: "}{tab === "cand" ? r.candidate : r.alias}</span>
+                      {r.blocked && <span className="block mt-0.5" style={{ color: C.danger }}>別の個体ID({r.conflictWith.map((x) => x.name).join("・")})の馬名と同じため、別の馬の可能性があります。登録できません。</span>}
+                    </span>
+                  </button>
+                );
+              })}
+              {rows.length > 300 && <div className="text-[11px] px-1" style={{ color: C.textDim }}>先頭300件を表示しています(全{rows.length}件)</div>}
+            </div>
+          )}
+        </div>
+        <div className="shrink-0 px-4" style={{ borderTop: `1px solid ${C.border}`, paddingTop: 12, paddingBottom: "max(16px, env(safe-area-inset-bottom))" }}>
+          {confirm ? (
+            <div>
+              <p className="text-xs leading-relaxed mb-2" style={{ color: C.text }}>
+                {tab === "cand" ? `選んだ${pickedRows.length}件を同一馬として登録します。正式な馬名は変更しません。登録後は、別名でも同じ馬として照合・検索されます(あとで解除できます)。` : `選んだ${pickedRows.length}件の別名を解除します(候補に戻ります)。`}
+              </p>
+              <div className="flex gap-2">
+                <button onClick={() => setConfirm(false)} disabled={busy} className="flex-1 py-3 rounded-lg text-sm font-semibold" style={{ color: C.textDim, border: `1px solid ${C.border}` }}>キャンセル</button>
+                <button onClick={run} disabled={busy} className="flex-1 py-3 rounded-lg text-sm font-bold" style={{ background: C.gold, color: C.bg }}>{busy ? "保存中…" : (tab === "cand" ? "登録する" : "解除する")}</button>
+              </div>
+            </div>
+          ) : (
+            <button onClick={() => setConfirm(true)} disabled={pickedRows.length === 0 || busy} className="w-full py-3 rounded-lg text-sm font-bold" style={{ background: pickedRows.length ? C.gold : C.surfaceRaised, color: pickedRows.length ? C.bg : C.textDim, minHeight: 48 }}>
+              {tab === "cand" ? `同一馬として登録(${pickedRows.length}件)` : `別名を解除(${pickedRows.length}件)`}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap, pedigreeDB, onOpenAlias, onClose }) {
+  const aliasPending = useMemo(() => listAliasCandidates(pedigreeDB).length, [pedigreeDB]);
   return (
     <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
       <div
@@ -5047,6 +5405,14 @@ function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap,
             aria-label="血統不足チェック"
           >
             <Dna size={16} />血統不足
+          </button>
+          <button
+            onClick={onOpenAlias}
+            className="w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 mb-4"
+            style={{ color: aliasPending ? C.gold : C.textDim, border: `1px solid ${aliasPending ? C.goldSoft : C.border}` }}
+            aria-label="別名候補"
+          >
+            <Pencil size={16} />別名候補{aliasPending ? `（${aliasPending}件）` : ""}
           </button>
 
           {result && (
@@ -5098,6 +5464,11 @@ function PedigreeImportModal({ importing, result, onPickFile, onOpenPedigreeGap,
                     <ResultStat label="要確認" value={(result.reviews || []).length} color={(result.reviews || []).length ? C.danger : undefined} />
                   </div>
                 </div>
+              )}
+              {result.aliasCandidateCount > 0 && (
+                <p className="text-[11px] leading-relaxed" style={{ color: C.gold }}>
+                  同じ個体IDで馬名が違う別名候補を{result.aliasCandidateCount}件残しました。「別名候補」から確認・登録できます(登録するまで、血統の参照・検索には使いません)。
+                </p>
               )}
               {(result.reviews || []).length > 0 && (
                 <div>
