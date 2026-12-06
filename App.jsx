@@ -3149,14 +3149,16 @@ function raceToDraft(race) {
     popularity: toSlots(race.popularity, RACE_POP_INIT),
   };
 }
-// 開催日の新しい順(同じ日は登録が新しい順)
-function sortRaces(races) {
+// 開催日の並び(表示だけ。保存データは変えない)。order: "desc"=新しい順(既定) / "asc"=古い順
+function sortRaces(races, order) {
+  const sign = order === "asc" ? -1 : 1;
   return [...races].sort((a, b) => {
-    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
-    if ((a.createdAt || 0) !== (b.createdAt || 0)) return (a.createdAt || 0) < (b.createdAt || 0) ? 1 : -1;
-    return a.id < b.id ? 1 : -1;
+    if (a.date !== b.date) return (a.date < b.date ? 1 : -1) * sign;
+    if ((a.createdAt || 0) !== (b.createdAt || 0)) return ((a.createdAt || 0) < (b.createdAt || 0) ? 1 : -1) * sign;
+    return (a.id < b.id ? 1 : -1) * sign;
   });
 }
+const RACE_SORT_KEY = "race-sort-order-v1"; // 端末内のみ(同期・バックアップの対象外)
 function upsertRace(db, race) {
   const races = db.races.some((r) => r.id === race.id)
     ? db.races.map((r) => (r.id === race.id ? race : r))
@@ -3260,8 +3262,8 @@ function RaceGradeBadge({ grade }) {
 }
 
 /* レース結果の一覧(開催日の新しい順) */
-function RaceResultsScreen({ raceDB, loadError, seasonText, onAdd, onOpen }) {
-  const races = useMemo(() => sortRaces(raceDB ? raceDB.races : []), [raceDB]);
+function RaceResultsScreen({ raceDB, loadError, seasonText, sortOrder, onSortChange, onAdd, onOpen }) {
+  const races = useMemo(() => sortRaces(raceDB ? raceDB.races : [], sortOrder), [raceDB, sortOrder]);
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 pb-10" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
       <div className="flex items-center justify-between mb-3">
@@ -3271,6 +3273,15 @@ function RaceResultsScreen({ raceDB, loadError, seasonText, onAdd, onOpen }) {
           style={{ minWidth: 44, minHeight: 44, background: C.gold, color: C.bg, opacity: (loadError || !raceDB) ? 0.4 : 1 }}>
           <Plus size={20} />
         </button>
+      </div>
+      <div className="flex gap-2 mb-3" role="group" aria-label="開催日の並び順">
+        {[["desc", "新しい順"], ["asc", "古い順"]].map(([v, label]) => (
+          <button key={v} onClick={() => onSortChange(v)} aria-pressed={sortOrder === v}
+            className="flex-1 rounded-lg text-xs font-semibold"
+            style={{ minHeight: 40, background: sortOrder === v ? C.gold : C.surfaceRaised, color: sortOrder === v ? C.bg : C.text, border: `1px solid ${sortOrder === v ? C.gold : C.border}` }}>
+            {label}
+          </button>
+        ))}
       </div>
       {loadError && (
         <div className="mb-3 p-3 rounded-lg text-xs leading-relaxed" style={{ background: `${C.danger}22`, border: `1px solid ${C.danger}`, color: C.danger }}>
@@ -3600,6 +3611,7 @@ export default function App() {
   // レース結果(年度ごとに別キー race-results-v1:<年度>。年度を切り替えると、その年度の分を読み込む)
   const [raceDB, setRaceDB] = useState(null);           // null = 未読み込み/読み込み失敗
   const [raceLoadError, setRaceLoadError] = useState(null);
+  const [raceSort, setRaceSort] = useState("desc"); // レース結果の並び順(端末内に保存・全年度共通)
   const [raceEditor, setRaceEditor] = useState(null);   // { raceId: string|null }
   const [raceDetailId, setRaceDetailId] = useState(null);
   const fileInputRef = useRef(null);
@@ -3698,6 +3710,8 @@ export default function App() {
       let raceLoaded = null, raceErr = null;
       try { raceLoaded = await loadRaceDBStrict(season); } catch (e3) { raceErr = (e3 && e3.message) ? e3.message : String(e3); }
       const lastBackup = await loadJSON(LAST_BACKUP_KEY, null); // 表示用のみ。読めなくても支障なし
+      let sortSaved = "desc";
+      try { const v = await loadJSON(RACE_SORT_KEY, null); if (v === "asc" || v === "desc") sortSaved = v; } catch (e4) { /* 読めなければ既定(新しい順) */ }
       setCurrentSeason(season);
       setHorses(h);
       setMarks(m);
@@ -3705,6 +3719,7 @@ export default function App() {
       setPedigreeDB(db);
       setRaceDB(raceLoaded);
       setRaceLoadError(raceErr);
+      setRaceSort(sortSaved);
       setDataWarning(warning);
       setLastBackupAt(typeof lastBackup === "number" ? lastBackup : null);
       setStorageWritesEnabled(true);
@@ -4097,6 +4112,15 @@ export default function App() {
     const r = await saveRaceDBVerified(currentSeason, next);
     if (r.ok) setRaceDB(next);
     return r;
+  };
+  // 並び順の変更: 画面はすぐ切り替え、端末内へ保存して読み戻す(レース結果のデータには触れない)
+  const changeRaceSort = async (v) => {
+    if (v !== "asc" && v !== "desc") return;
+    setRaceSort(v);
+    const r = await storageSet(RACE_SORT_KEY, JSON.stringify(v), false);
+    let okSaved = !!(r && r.ok);
+    if (okSaved) { try { okSaved = (await loadJSON(RACE_SORT_KEY, null)) === v; } catch (e) { okSaved = false; } }
+    if (!okSaved) showToast("並び順を保存できませんでした(次回は元の並び順に戻ります)");
   };
   const handleSaveRace = async (race) => {
     if (!raceDB) return { ok: false, message: "レース結果を読み込めていないため、保存できません" };
@@ -4907,7 +4931,7 @@ export default function App() {
 
       {/* メインコンテンツ */}
       {screen === "races" ? (
-        <RaceResultsScreen raceDB={raceDB} loadError={raceLoadError} seasonText={seasonLabel(currentSeason)}
+        <RaceResultsScreen raceDB={raceDB} loadError={raceLoadError} seasonText={seasonLabel(currentSeason)} sortOrder={raceSort} onSortChange={changeRaceSort}
           onAdd={() => setRaceEditor({ raceId: null })} onOpen={(id) => setRaceDetailId(id)} />
       ) : horses.length === 0 ? (
         <EmptyState onPick={() => fileInputRef.current?.click()} onRestore={() => backupFileInputRef.current?.click()} onSync={() => setSyncModalOpen(true)} importing={importing} />
