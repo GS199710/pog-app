@@ -22,6 +22,33 @@ const C = {
   goldSoft: "#8A7327",
   danger: "#B5544A",
 };
+// 表示色(端末内設定)。C は画面全体の色の置き場で、テーマを切り替えるとその中身を差し替える(App の描画の先頭で適用)。
+const THEMES = {
+  dark: { ...C },
+  white: {
+    bg: "#F4F6F4",
+    surface: "#FFFFFF",
+    surfaceRaised: "#EBEFEC",
+    border: "#CBD3CD",
+    text: "#1A231D",
+    textDim: "#58655C",
+    gold: "#8A6A0A",
+    goldSoft: "#C2A24A",
+    danger: "#B3382C",
+  },
+};
+const THEME_KEY = "display-theme-v1"; // 端末内のみ(同期・バックアップの対象外)
+let _themeName = "dark";
+function applyTheme(name) {
+  _themeName = name === "white" ? "white" : "dark";
+  Object.assign(C, THEMES[_themeName]);
+}
+// 印の色(ユーザー設定の色)を、ホワイトテーマでは白地で読める濃さにして表示する(保存している色は変えない)
+function tc(hex) {
+  if (_themeName !== "white" || typeof hex !== "string" || !/^#[0-9a-fA-F]{6}$/.test(hex)) return hex;
+  const f = (i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * 0.62).toString(16).padStart(2, "0");
+  return `#${f(1)}${f(3)}${f(5)}`;
+}
 const SEX_COLOR = { "牡": "#4A6FA5", "牝": "#B5647A", "せん": "#7A7A72" };
 const sexColor = (s) => SEX_COLOR[s] || "#5B6960";
 
@@ -3204,7 +3231,72 @@ function resolveRaceView(race, byId) {
   const f = (entries) => entries.map((e) => ({ ...e, horse: resolveRaceHorse(e.horse, byId) }));
   return { ...race, finish: f(race.finish), popularity: f(race.popularity) };
 }
+// 馬ごとのレース結果(その年度のレースだけ。登録番号で紐付け。開催日の新しい順)。
+// 戻り値: [{ raceId, name, grade, date, pop(人気。未登録ならnull), fin(着順。未登録ならnull) }]
+function raceResultsForHorse(raceDB, horseId) {
+  if (!raceDB || !raceDB.races) return [];
+  const id = String(horseId);
+  const out = [];
+  for (const race of sortRaces(raceDB.races, "desc")) {
+    const p = race.popularity.find((e) => String(e.horse.id) === id);
+    const f = race.finish.find((e) => String(e.horse.id) === id);
+    if (!p && !f) continue;
+    out.push({ raceId: race.id, name: race.name, grade: race.grade, date: race.date, pop: p ? p.rank : null, fin: f ? f.rank : null });
+  }
+  return out;
+}
+// レース結果フィルター。f = { reg, pop3, win, top5 }。reg が false なら null(絞り込みなし)。
+// 選んだ条件は「同じレースの中で」すべて満たす必要がある(AND)。人気だけ・着順だけの登録は、もう一方の条件を満たさない。
+// 戻り値: 条件を満たした馬の登録番号の Set(同じ馬は1つ)。
+function raceFilterIds(raceDB, f) {
+  if (!f || !f.reg) return null;
+  const ids = new Set();
+  if (!raceDB || !raceDB.races) return ids;
+  for (const race of raceDB.races) {
+    const per = new Map();
+    race.finish.forEach((e) => { const k = String(e.horse.id); per.set(k, { ...(per.get(k) || {}), fin: e.rank }); });
+    race.popularity.forEach((e) => { const k = String(e.horse.id); per.set(k, { ...(per.get(k) || {}), pop: e.rank }); });
+    per.forEach((v, k) => {
+      if (f.pop3 && !(v.pop != null && v.pop <= 3)) return;
+      if (f.win && !(v.fin != null && v.fin === 1)) return;
+      if (f.top5 && !(v.fin != null && v.fin <= 5)) return;
+      ids.add(k);
+    });
+  }
+  return ids;
+}
+const RACE_FILTER_OFF = { reg: false, pop3: false, win: false, top5: false };
+const raceFilterLabel = (f) => ["レース結果登録馬", f.pop3 && "1〜3人気", f.win && "1着", f.top5 && "1〜5着"].filter(Boolean).join("・");
 /*@@RACECORE-END*/
+
+/*@@EXPCORE-BEGIN*/
+// 用途別エクスポート(馬一覧・血統データ・レース結果)。印・候補馬チェック・順位・カテゴリは含めない。メモは馬ごとに note として含める。
+// parts: { horses, pedigree, raceResults }(true のものだけ出力)。読み取りのみで、保存データは変更しない。
+const EXPORT_KIND = "pog-export";
+function buildPurposeExport({ season, label, horses, marks, pedigree, pedigreeConflicts, raceDB, parts, now }) {
+  const out = { kind: EXPORT_KIND, exportVersion: 1, exportedAt: now || new Date().toISOString(), season, label, parts: [] };
+  if (parts.horses) {
+    out.parts.push("horses");
+    out.horses = (horses || []).map((h) => {
+      const m = marks && marks[h.id];
+      const note = m && typeof m.note === "string" && m.note.trim() ? m.note : "";
+      const base = { ...h };
+      delete base.checked; delete base.categoryId; delete base.rank; delete base.mark; delete base.note;
+      return note ? { ...base, note } : base;
+    });
+  }
+  if (parts.pedigree) {
+    out.parts.push("pedigree");
+    out.pedigree = pedigree || { version: 1, horses: {} };
+    if (pedigreeConflicts) out.pedigreeConflicts = pedigreeConflicts;
+  }
+  if (parts.raceResults) {
+    out.parts.push("raceResults");
+    out.raceResults = raceDB || { version: 1, races: [] };
+  }
+  return out;
+}
+/*@@EXPCORE-END*/
 
 /* ------------------------------------------------------------
    レース結果の保存・読み込み(血統データと同じ安全な方式)
@@ -3604,6 +3696,8 @@ export default function App() {
   const [monthModalOpen, setMonthModalOpen] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("");
   const [onlyMarked, setOnlyMarked] = useState(false);
+  const [raceFilter, setRaceFilter] = useState(RACE_FILTER_OFF); // レース結果フィルター(馬一覧)
+  const [candidateRaceFilter, setCandidateRaceFilter] = useState(RACE_FILTER_OFF); // レース結果フィルター(候補馬)
   const [showFilters, setShowFilters] = useState(false);
   const [sortBy, setSortBy] = useState("name");
   const [page, setPage] = useState(1);
@@ -3611,6 +3705,10 @@ export default function App() {
   // レース結果(年度ごとに別キー race-results-v1:<年度>。年度を切り替えると、その年度の分を読み込む)
   const [raceDB, setRaceDB] = useState(null);           // null = 未読み込み/読み込み失敗
   const [raceLoadError, setRaceLoadError] = useState(null);
+  const [theme, setTheme] = useState("dark"); // 表示色(端末内に保存)
+  applyTheme(theme); // 子コンポーネントの描画より前に色を切り替える
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [raceSort, setRaceSort] = useState("desc"); // レース結果の並び順(端末内に保存・全年度共通)
   const [raceEditor, setRaceEditor] = useState(null);   // { raceId: string|null }
   const [raceDetailId, setRaceDetailId] = useState(null);
@@ -3710,6 +3808,8 @@ export default function App() {
       let raceLoaded = null, raceErr = null;
       try { raceLoaded = await loadRaceDBStrict(season); } catch (e3) { raceErr = (e3 && e3.message) ? e3.message : String(e3); }
       const lastBackup = await loadJSON(LAST_BACKUP_KEY, null); // 表示用のみ。読めなくても支障なし
+      let themeSaved = "dark";
+      try { const v = await loadJSON(THEME_KEY, null); if (v === "white" || v === "dark") themeSaved = v; } catch (e5) { /* 読めなければ既定(ダーク) */ }
       let sortSaved = "desc";
       try { const v = await loadJSON(RACE_SORT_KEY, null); if (v === "asc" || v === "desc") sortSaved = v; } catch (e4) { /* 読めなければ既定(新しい順) */ }
       setCurrentSeason(season);
@@ -3720,6 +3820,7 @@ export default function App() {
       setRaceDB(raceLoaded);
       setRaceLoadError(raceErr);
       setRaceSort(sortSaved);
+      setTheme(themeSaved);
       setDataWarning(warning);
       setLastBackupAt(typeof lastBackup === "number" ? lastBackup : null);
       setStorageWritesEnabled(true);
@@ -3812,6 +3913,8 @@ export default function App() {
       setDamLineRange("");
       setCategoryFilter("");
       setOnlyMarked(false);
+      setRaceFilter(RACE_FILTER_OFF);
+      setCandidateRaceFilter(RACE_FILTER_OFF);
       setPage(1);
       setCandidateQuery({ name: "", sire: "", dam: "" });
       setCandidateSex("");
@@ -4112,6 +4215,40 @@ export default function App() {
     const r = await saveRaceDBVerified(currentSeason, next);
     if (r.ok) setRaceDB(next);
     return r;
+  };
+  // 表示色の変更: 画面はすぐ切り替え、端末内へ保存して読み戻す(馬・血統・印・メモ・レース結果には触れない)
+  const changeTheme = async (v) => {
+    if (v !== "white" && v !== "dark") return;
+    setTheme(v);
+    const r = await storageSet(THEME_KEY, JSON.stringify(v), false);
+    let okSaved = !!(r && r.ok);
+    if (okSaved) { try { okSaved = (await loadJSON(THEME_KEY, null)) === v; } catch (e) { okSaved = false; } }
+    if (!okSaved) showToast("表示色を保存できませんでした(次回は元の表示色に戻ります)");
+  };
+  useEffect(() => {
+    const bg = THEMES[theme === "white" ? "white" : "dark"].bg;
+    try {
+      document.documentElement.style.background = bg;
+      document.body.style.background = bg;
+      const root = document.getElementById("root"); if (root) root.style.background = bg;
+      const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute("content", bg);
+    } catch (e) { /* 表示だけの処理 */ }
+  }, [theme]);
+  // 用途別エクスポート(読み取りのみ)。読み込みに失敗している項目は、空で書き出さないよう中止する。
+  const exportPurpose = async (parts) => {
+    if (loadError) return { ok: false, message: "データを読み込めていないため、書き出しを中止しました" };
+    if (parts.raceResults && (raceLoadError || !raceDB)) return { ok: false, message: "レース結果を読み込めていないため、書き出しを中止しました" };
+    let conflicts = null;
+    if (parts.pedigree) {
+      try { const list = await loadJSONOrThrow(PEDIGREE_CONFLICTS_STORAGE_KEY, []); if (Array.isArray(list) && list.length > 0) conflicts = list; }
+      catch (e) { return { ok: false, message: "血統の矛盾データを読み込めなかったため、書き出しを中止しました" }; }
+    }
+    const data = buildPurposeExport({ season: currentSeason, label: seasonLabel(currentSeason), horses, marks, pedigree: pedigreeDB, pedigreeConflicts: conflicts, raceDB, parts });
+    const d = new Date();
+    const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const filename = `pog-export-${ymd}.json`;
+    saveBackupJsonFile(filename, JSON.stringify(data));
+    return { ok: true, filename };
   };
   // 並び順の変更: 画面はすぐ切り替え、端末内へ保存して読み戻す(レース結果のデータには触れない)
   const changeRaceSort = async (v) => {
@@ -4414,6 +4551,8 @@ export default function App() {
     // 他の条件を先に適用して絞ってから計算する。血統データは読み取りのみ。
     list = filterByDamLine(list, pedigreeDB, selectedDamLines, damLineRange);
     // 「印ありのみ」は"印(categoryId)が付いている馬"を指す。チェック(checked)の有無とは無関係。
+    // レース結果フィルター(現在の年度のレース結果。選んだ条件は同じレース内でAND。他の条件ともAND)
+    if (raceFilter.reg) { const ids = raceFilterIds(raceDB, raceFilter); list = list.filter((h) => ids.has(String(h.id))); }
     if (onlyMarked) list = list.filter((h) => !!marks[h.id]?.categoryId);
     if (categoryFilter) list = list.filter((h) => marks[h.id]?.categoryId === categoryFilter);
 
@@ -4422,11 +4561,11 @@ export default function App() {
     if (sortBy === "birth") arr.sort((a, b) => (a.birthDate || "").localeCompare(b.birthDate || ""));
     if (sortBy === "marked") arr.sort((a, b) => (marks[b.id]?.updatedAt || 0) - (marks[a.id]?.updatedAt || 0));
     return arr;
-  }, [horses, q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, pedigreeDB, onlyMarked, categoryFilter, marks, sortBy]);
+  }, [horses, q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, pedigreeDB, onlyMarked, categoryFilter, marks, sortBy, raceFilter, raceDB]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  useEffect(() => { setPage(1); }, [q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, onlyMarked, categoryFilter, sortBy]);
+  useEffect(() => { setPage(1); }, [q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, onlyMarked, categoryFilter, sortBy, raceFilter]);
 
   // markedCount = 印(categoryId)が付いている頭数。checkedCount = 候補馬チェックが付いている頭数。
   // 完全に別カウントとして扱う。
@@ -4505,6 +4644,7 @@ export default function App() {
       list = list.filter((h) => set.has(birthMonthOf(h.birthDate)));
     }
     list = filterByDamLine(list, pedigreeDB, candidateSelectedDamLines, candidateDamLineRange); // 牝系複数馬
+    if (candidateRaceFilter.reg) { const ids = raceFilterIds(raceDB, candidateRaceFilter); list = list.filter((h) => ids.has(String(h.id))); } // レース結果フィルター
 
     const arr = [...list];
     if (candidateSortBy === "name") arr.sort((a, b) => a.name.localeCompare(b.name, "ja"));
@@ -4540,7 +4680,7 @@ export default function App() {
   }, [
     candidateBaseHorses, marks, categories, candidateMarkFilter, candidateQuery, candidateSex, candidateRegionFilter,
     candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths, candidateSelectedDamSires, candidateSortBy,
-    candidateSelectedDamLines, candidateDamLineRange, pedigreeDB,
+    candidateSelectedDamLines, candidateDamLineRange, pedigreeDB, candidateRaceFilter, raceDB,
   ]);
 
   // 折りたたみ時に表示する、候補馬画面の検索条件の要約
@@ -4556,8 +4696,9 @@ export default function App() {
     if (candidateSelectedDamSires.length) parts.push(`母父${candidateSelectedDamSires.length}件`);
     if (candidateSelectedDamLines.length) parts.push(`牝系複数馬${candidateSelectedDamLines.length}件${candidateDamLineRange ? damLineRangeLabel(candidateDamLineRange) : ""}`);
     if (candidateSelectedMonths.length) parts.push(`生まれ月${candidateSelectedMonths.length}件`);
+    if (candidateRaceFilter.reg) parts.push(raceFilterLabel(candidateRaceFilter));
     return parts;
-  }, [candidateQuery, candidateSex, candidateRegionFilter, candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths, candidateSelectedDamSires, candidateSelectedDamLines, candidateDamLineRange]);
+  }, [candidateQuery, candidateSex, candidateRegionFilter, candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths, candidateSelectedDamSires, candidateSelectedDamLines, candidateDamLineRange, candidateRaceFilter]);
 
   // 折りたたみ時に表示する、現在の絞り込み条件の要約(例: 「牡　調教師2名　生産者2件　◎」)
   const filterSummaryParts = useMemo(() => {
@@ -4572,12 +4713,13 @@ export default function App() {
     if (selectedDamLines.length) parts.push(`牝系複数馬${selectedDamLines.length}件${damLineRange ? damLineRangeLabel(damLineRange) : ""}`);
     if (selectedMonths.length) parts.push(`生まれ月${selectedMonths.length}件`);
     if (onlyMarked) parts.push("印あり");
+    if (raceFilter.reg) parts.push(raceFilterLabel(raceFilter));
     if (categoryFilter) {
       const c = catById(categoryFilter);
       if (c) parts.push(c.mark);
     }
     return parts;
-  }, [q.sire, q.dam, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, onlyMarked, categoryFilter, categories]);
+  }, [q.sire, q.dam, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange, onlyMarked, categoryFilter, categories, raceFilter]);
 
   // カテゴリ(印)の追加・編集・削除。すべて現在の年度の categories-v1:<年度> に
   // 保存する(marks/horsesなど他のデータには触れない)。
@@ -4714,36 +4856,12 @@ export default function App() {
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
-              onClick={() => { setPedigreeImportResult(null); setPedigreeImportOpen(true); }}
-              className="flex items-center justify-center px-2.5 py-2 rounded-lg shrink-0"
-              style={{ background: C.surfaceRaised, border: `1px solid ${C.border}`, color: C.textDim }}
-              aria-label="血統データ管理"
+              onClick={() => setSettingsOpen(true)}
+              className="flex items-center justify-center rounded-lg shrink-0"
+              style={{ minWidth: 44, minHeight: 44, background: C.surfaceRaised, border: `1px solid ${["error", "auth", "conflict", "halted"].includes(syncStatus.phase) ? C.danger : C.border}`, color: C.textDim }}
+              aria-label="設定"
             >
-              <Dna size={14} />
-            </button>
-            <button
-              onClick={() => setSyncModalOpen(true)}
-              className="flex items-center justify-center px-2.5 py-2 rounded-lg shrink-0"
-              style={{ background: C.surfaceRaised, border: `1px solid ${["error", "auth", "conflict", "halted"].includes(syncStatus.phase) ? C.danger : C.border}`, color: syncStatus.repo ? C.gold : C.textDim }}
-              aria-label="GitHub同期"
-            >
-              <Cloud size={14} />
-            </button>
-            <button
-              onClick={() => setBackupModalOpen(true)}
-              className="flex items-center justify-center px-2.5 py-2 rounded-lg shrink-0"
-              style={{ background: C.surfaceRaised, border: `1px solid ${C.border}`, color: C.textDim }}
-              aria-label="データのエクスポート・バックアップ"
-            >
-              <Download size={14} />
-            </button>
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold shrink-0"
-              style={{ background: C.surfaceRaised, border: `1px solid ${C.border}`, color: C.gold }}
-            >
-              {importing ? <RefreshCw size={14} className="animate-spin" /> : <Upload size={14} />}
-              {horses.length ? "更新" : "CSV読込"}
+              {importing ? <RefreshCw size={18} className="animate-spin" /> : <Settings size={18} />}
             </button>
           </div>
           <input
@@ -4885,6 +5003,7 @@ export default function App() {
                   </button>
                 </div>
                 <DamLineFilterRow selected={selectedDamLines} onOpen={() => setDamLineModalOpen(true)} range={damLineRange} onRangeChange={setDamLineRange} />
+                <RaceFilterRow value={raceFilter} onChange={setRaceFilter} />
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   <button
                     onClick={() => setOnlyMarked((v) => !v)}
@@ -4895,7 +5014,7 @@ export default function App() {
                     <button key={c.id}
                       onClick={() => setCategoryFilter((v) => v === c.id ? "" : c.id)}
                       className="px-2 py-1 rounded-full text-xs font-semibold"
-                      style={{ background: categoryFilter === c.id ? c.color : "transparent", color: categoryFilter === c.id ? C.bg : c.color, border: `1px solid ${c.color}` }}
+                      style={{ background: categoryFilter === c.id ? c.color : "transparent", color: categoryFilter === c.id ? C.bg : tc(c.color), border: `1px solid ${tc(c.color)}` }}
                     >{c.mark} {c.label}</button>
                   ))}
                   <button onClick={() => setCategoryManageOpen(true)} className="px-2 py-1 rounded-full text-xs flex items-center gap-0.5" style={{ color: C.textDim, border: `1px dashed ${C.border}` }}>
@@ -4969,6 +5088,7 @@ export default function App() {
           sortBy={candidateSortBy}
           setSortBy={setCandidateSortBy}
           filtersExpanded={candidateFiltersExpanded}
+          raceFilter={candidateRaceFilter} setRaceFilter={setCandidateRaceFilter}
           setFiltersExpanded={setCandidateFiltersExpanded}
           filterSummaryParts={candidateFilterSummaryParts}
           onExport={() => exportCandidatesToCsv(candidateHorses, marks, catById)}
@@ -5139,6 +5259,26 @@ export default function App() {
         />
       )}
 
+      {settingsOpen && (
+        <SettingsModal
+          theme={theme} onTheme={changeTheme}
+          syncProblem={["error", "auth", "conflict", "halted"].includes(syncStatus.phase)} syncConnected={!!syncStatus.repo}
+          hasHorses={horses.length > 0} importing={importing}
+          onPedigree={() => { setSettingsOpen(false); setPedigreeImportResult(null); setPedigreeImportOpen(true); }}
+          onSync={() => { setSettingsOpen(false); setSyncModalOpen(true); }}
+          onBackup={() => { setSettingsOpen(false); setBackupModalOpen(true); }}
+          onExport={() => { setSettingsOpen(false); setExportModalOpen(true); }}
+          onCsv={() => { setSettingsOpen(false); fileInputRef.current?.click(); }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+      {exportModalOpen && (
+        <PurposeExportModal
+          season={currentSeason} horsesCount={horses.length} raceCount={raceDB ? raceDB.races.length : 0}
+          pedigreeCount={pedigreeDB && pedigreeDB.horses ? Object.keys(pedigreeDB.horses).length : 0}
+          onExport={exportPurpose} onClose={() => setExportModalOpen(false)}
+        />
+      )}
       {pedigreeImportOpen && (
         <PedigreeImportModal
           importing={pedigreeImporting}
@@ -5287,6 +5427,7 @@ export default function App() {
           mark={marks[selected.id]}
           checked={!!marks[selected.id]?.checked}
           categories={categories}
+          raceEntries={raceResultsForHorse(raceDB, selected.id)}
           onClose={() => setSelected(null)}
           onSetMark={(cid) => setMark(selected.id, cid)}
           onSetNote={(note) => setNote(selected.id, note)}
@@ -5337,7 +5478,7 @@ function HorseRow({ horse, mark, category, checked, rank, onOpen, onCycleMark, o
         </span>
       </button>
       <button onClick={onCycleMark} className="flex items-center justify-center px-3" style={{ minWidth: 52, borderRight: `1px solid ${C.border}` }}>
-        <span style={{ fontSize: 20, color: category ? category.color : C.border, fontWeight: 700 }}>
+        <span style={{ fontSize: 20, color: category ? tc(category.color) : C.border, fontWeight: 700 }}>
           {category ? category.mark : "・"}
         </span>
       </button>
@@ -5382,7 +5523,7 @@ function CandidateScreen({
   selectedTrainers, onOpenTrainerModal, selectedBreeders, onOpenBreederModal,
   selectedMonths, onOpenMonthModal, selectedDamSires, onOpenDamSireModal,
   selectedDamLines, onOpenDamLineModal, damLineRange, onDamLineRangeChange,
-  sortBy, setSortBy, filtersExpanded, setFiltersExpanded, filterSummaryParts,
+  sortBy, setSortBy, filtersExpanded, setFiltersExpanded, filterSummaryParts, raceFilter, setRaceFilter,
   onExport, onOpenRanking, summary, onOpenNoteList,
 }) {
   // 件数はsummary(候補馬全体)から。フィルターの値は従来どおり ""(すべて) / category.id / CANDIDATE_NO_MARK / CANDIDATE_HAS_NOTE
@@ -5450,7 +5591,7 @@ function CandidateScreen({
                 }}
               >
                 {chip.mark ? (
-                  <span style={{ color: active ? C.bg : chip.color, fontWeight: 700 }}>{chip.mark}</span>
+                  <span style={{ color: active ? C.bg : tc(chip.color), fontWeight: 700 }}>{chip.mark}</span>
                 ) : chip.label}
                 {" "}{chip.count}
               </button>
@@ -5547,6 +5688,7 @@ function CandidateScreen({
               </button>
             </div>
             <DamLineFilterRow selected={selectedDamLines} onOpen={onOpenDamLineModal} range={damLineRange} onRangeChange={onDamLineRangeChange} />
+            <RaceFilterRow value={raceFilter} onChange={setRaceFilter} />
             <div className="flex justify-end items-center pt-1">
               <button
                 onClick={() => setFiltersExpanded(false)}
@@ -5608,7 +5750,7 @@ function CandidateScreen({
 /* ============================================================
    詳細モーダル
    ============================================================ */
-function HorseDetail({ horse, mark, checked, categories, onClose, onSetMark, onSetNote, onToggleChecked, onViewPedigree, onRename, onAssignRank, onRemoveRank }) {
+function HorseDetail({ horse, mark, checked, categories, raceEntries, onClose, onSetMark, onSetNote, onToggleChecked, onViewPedigree, onRename, onAssignRank, onRemoveRank }) {
   const rank = mark?.rank || null;
   // 馬名の編集: 鉛筆→入力→「変更する」→確認ポップアップ→確定した場合のみ保存
   const [editingName, setEditingName] = useState(false);
@@ -5769,7 +5911,7 @@ function HorseDetail({ horse, mark, checked, categories, onClose, onSetMark, onS
           {categories.map((c) => (
             <button key={c.id} onClick={() => onSetMark(mark?.categoryId === c.id ? null : c.id)}
               className="px-2.5 py-1.5 rounded-full text-xs font-semibold"
-              style={{ background: mark?.categoryId === c.id ? c.color : "transparent", color: mark?.categoryId === c.id ? C.bg : c.color, border: `1px solid ${c.color}` }}>
+              style={{ background: mark?.categoryId === c.id ? c.color : "transparent", color: mark?.categoryId === c.id ? C.bg : tc(c.color), border: `1px solid ${tc(c.color)}` }}>
               {c.mark} {c.label}
             </button>
           ))}
@@ -5798,6 +5940,22 @@ function HorseDetail({ horse, mark, checked, categories, onClose, onSetMark, onS
               ))}
             </div>
           </details>
+        )}
+
+        {raceEntries && raceEntries.length > 0 && (
+          <div className="mt-3">
+            <div className="text-xs mb-1" style={{ color: C.textDim }}>レース結果</div>
+            <div className="space-y-1.5">
+              {raceEntries.map((e) => (
+                <div key={e.raceId} className="flex items-center gap-2 px-3 py-2 rounded-lg" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>
+                  <div className="min-w-0 flex-1 text-sm font-semibold break-words">{e.name}</div>
+                  <RaceGradeBadge grade={e.grade} />
+                  {e.pop != null && <span className="shrink-0 text-xs" style={{ color: C.textDim }}>{e.pop}人気</span>}
+                  {e.fin != null && <span className="shrink-0 text-xs font-bold" style={{ color: e.fin === 1 ? C.gold : C.text }}>{e.fin}着</span>}
+                </div>
+              ))}
+            </div>
+          </div>
         )}
 
         <div className="mt-3">
@@ -5859,6 +6017,22 @@ function HorseDetail({ horse, mark, checked, categories, onClose, onSetMark, onS
    汎用: 複数選択モーダル(調教師・生産者などで共用)
    ============================================================ */
 /* 牝系複数馬の検索行: 「牝系複数馬」(複数選択)+「本数」(範囲)。馬一覧・候補馬の両方で使う。 */
+/* レース結果フィルター(馬一覧・候補馬で共通)。「レース結果登録馬」をONにしたときだけ、追加条件を表示する。 */
+function RaceFilterRow({ value, onChange }) {
+  const chip = (on, label, onClick, key) => (
+    <button key={key} onClick={onClick} aria-pressed={on} className="px-2 py-1 rounded-full text-xs font-semibold"
+      style={{ background: on ? C.gold : "transparent", color: on ? C.bg : C.textDim, border: `1px solid ${on ? C.gold : C.border}`, minHeight: 28 }}>{label}</button>
+  );
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-1" role="group" aria-label="レース結果フィルター">
+      {chip(value.reg, "レース結果登録馬", () => onChange(value.reg ? RACE_FILTER_OFF : { ...RACE_FILTER_OFF, reg: true }), "reg")}
+      {value.reg && chip(value.pop3, "1〜3人気のみ", () => onChange({ ...value, pop3: !value.pop3 }), "pop3")}
+      {value.reg && chip(value.win, "1着馬のみ", () => onChange({ ...value, win: !value.win }), "win")}
+      {value.reg && chip(value.top5, "1〜5着馬のみ", () => onChange({ ...value, top5: !value.top5 }), "top5")}
+    </div>
+  );
+}
+
 function DamLineFilterRow({ selected, onOpen, range, onRangeChange }) {
   return (
     <div className="flex gap-2 pt-1 items-center">
@@ -6659,7 +6833,7 @@ function CategoryEditRow({ category, confirmingDelete, onEdit, onRequestDelete, 
           onChange={(e) => setMark(e.target.value.slice(0, 2))}
           onBlur={() => mark !== category.mark && onEdit({ mark: mark || category.mark })}
           className="w-12 px-1 py-2 rounded text-center text-lg font-bold outline-none"
-          style={{ background: C.surface, border: `1px solid ${C.border}`, color: category.color }}
+          style={{ background: C.surface, border: `1px solid ${C.border}`, color: tc(category.color) }}
         />
         <input
           value={label}
@@ -6742,7 +6916,7 @@ function NoteListModal({ candidateHorses, marks, catById, onOpen, onClose }) {
                           {m.rank}
                         </span>
                       ) : null}
-                      {category && <span style={{ color: category.color, fontWeight: 700, fontSize: 14 }}>{category.mark}</span>}
+                      {category && <span style={{ color: tc(category.color), fontWeight: 700, fontSize: 14 }}>{category.mark}</span>}
                       <span className="text-sm font-bold truncate">{h.name}</span>
                     </div>
                     <div className="text-xs mt-1.5 truncate" style={{ color: C.text }}>
@@ -6766,7 +6940,7 @@ function NoteListModal({ candidateHorses, marks, catById, onOpen, onClose }) {
    対象: 候補馬のみ(チェック済みの馬すべて。検索条件の絞り込みとは独立)／全馬。
    馬名タップで馬詳細を開き、閉じるとこの一覧に戻る。
    ============================================================ */
-const GAP_STATE_COLOR = { A: C.gold, B: C.textDim, C: C.danger, D: "#D9A441" };
+const GAP_STATE_COLOR = { get A() { return C.gold; }, get B() { return C.textDim; }, get C() { return C.danger; }, get D() { return tc("#D9A441"); } };
 const GAP_STATE_ORDER = { C: 0, D: 1, B: 2, A: 3 };
 const GAP_VIEW_LIMIT = 200;
 
@@ -7120,7 +7294,7 @@ function RankingModal({ candidateHorses, marks, catById, onMoveUp, onMoveDown, o
                     </span>
                     <button onClick={() => onOpen(h)} className="flex-1 min-w-0 text-left" style={{ minHeight: 32 }}>
                       <div className="flex items-center gap-1">
-                        {category && <span style={{ color: category.color, fontWeight: 700, fontSize: 13 }}>{category.mark}</span>}
+                        {category && <span style={{ color: tc(category.color), fontWeight: 700, fontSize: 13 }}>{category.mark}</span>}
                         <span className="text-sm font-semibold truncate">{h.name}</span>
                       </div>
                     </button>
@@ -7169,7 +7343,7 @@ function RankingModal({ candidateHorses, marks, catById, onMoveUp, onMoveDown, o
                   return (
                     <div key={h.id} className="flex items-center gap-2 px-2.5 py-2 rounded-lg" style={{ background: C.surface, border: `1px solid ${C.border}` }}>
                       <button onClick={() => onOpen(h)} className="flex-1 min-w-0 flex items-center gap-1 text-left" style={{ minHeight: 32 }}>
-                        {category && <span style={{ color: category.color, fontWeight: 700, fontSize: 13 }}>{category.mark}</span>}
+                        {category && <span style={{ color: tc(category.color), fontWeight: 700, fontSize: 13 }}>{category.mark}</span>}
                         <span className="text-sm truncate">{h.name}</span>
                       </button>
                       <button
@@ -7284,6 +7458,91 @@ function StorageErrorScreen({ error, onRetry }) {
             <AutoBackupList season={error.season} onRestored={onRetry} />
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+/* 設定メニュー(右上の歯車)。既存の機能を1か所に集約しただけで、各機能の中身は変えない。 */
+function SettingsModal({ theme, onTheme, syncProblem, syncConnected, hasHorses, importing, onPedigree, onSync, onBackup, onExport, onCsv, onClose }) {
+  const Item = ({ icon, label, sub, onClick, color, ariaLabel }) => (
+    <button onClick={onClick} aria-label={ariaLabel || label} className="w-full flex items-center gap-3 px-3 text-left rounded-xl"
+      style={{ minHeight: 56, background: C.surfaceRaised, border: `1px solid ${C.border}` }}>
+      <span className="shrink-0 flex items-center justify-center" style={{ width: 28, color: color || C.textDim }}>{icon}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm font-semibold">{label}</span>
+        {sub && <span className="block text-[11px] mt-0.5" style={{ color: C.textDim }}>{sub}</span>}
+      </span>
+      <ChevronRight size={16} color={C.textDim} />
+    </button>
+  );
+  return (
+    <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
+      <div className="w-full sm:max-w-md flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface, border: `1px solid ${C.border}`, maxHeight: "88%", color: C.text }} onClick={(e) => e.stopPropagation()}>
+        <div className="shrink-0 flex items-center justify-between px-4" style={{ background: C.surfaceRaised, borderBottom: `1px solid ${C.border}`, paddingTop: 12, paddingBottom: 12 }}>
+          <span className="text-sm font-bold">設定</span>
+          <button onClick={onClose} aria-label="閉じる" style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center"><X size={20} color={C.textDim} /></button>
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          <div className="rounded-xl p-3" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>
+            <div className="text-sm font-semibold mb-2">表示色</div>
+            <div className="flex gap-2" role="group" aria-label="表示色">
+              {[["dark", "ダーク"], ["white", "ホワイト"]].map(([v, label]) => (
+                <button key={v} onClick={() => onTheme(v)} aria-pressed={theme === v} className="flex-1 rounded-lg text-xs font-semibold"
+                  style={{ minHeight: 40, background: theme === v ? C.gold : C.surface, color: theme === v ? C.bg : C.text, border: `1px solid ${theme === v ? C.gold : C.border}` }}>{label}</button>
+              ))}
+            </div>
+          </div>
+          <Item icon={<Dna size={18} />} label="血統データ登録" sub="血統データの取り込み・管理" ariaLabel="血統データ管理" onClick={onPedigree} />
+          <Item icon={<Cloud size={18} />} label="GitHub同期" sub={syncProblem ? "要確認の状態です" : syncConnected ? "設定済み" : "未設定"} ariaLabel="GitHub同期" color={syncProblem ? C.danger : syncConnected ? C.gold : undefined} onClick={onSync} />
+          <Item icon={<Download size={18} />} label="データのエクスポート・バックアップ" sub="完全バックアップ・復元" ariaLabel="データのエクスポート・バックアップ" onClick={onBackup} />
+          <Item icon={<FileDown size={18} />} label="用途別エクスポート" sub="馬一覧・血統データ・レース結果を書き出し" ariaLabel="用途別エクスポート" onClick={onExport} />
+          <Item icon={importing ? <RefreshCw size={18} className="animate-spin" /> : <Upload size={18} />} label={hasHorses ? "アプリの更新(CSV更新)" : "CSV読込"} sub="馬データのCSVを読み込んで更新" ariaLabel="CSV読込・更新" color={C.gold} onClick={onCsv} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 用途別エクスポート。馬一覧・血統データ・レース結果だけを書き出す(候補馬・印は含めない)。読み取りのみで、保存データは変更しない。 */
+function PurposeExportModal({ season, horsesCount, raceCount, pedigreeCount, onExport, onClose }) {
+  const [parts, setParts] = useState({ horses: true, pedigree: true, raceResults: true });
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const any = parts.horses || parts.pedigree || parts.raceResults;
+  const Row = ({ k, label, sub }) => (
+    <button onClick={() => setParts((p) => ({ ...p, [k]: !p[k] }))} role="checkbox" aria-checked={parts[k]} aria-label={label}
+      className="w-full flex items-center gap-3 px-3 text-left rounded-xl" style={{ minHeight: 56, background: C.surfaceRaised, border: `1px solid ${parts[k] ? C.gold : C.border}` }}>
+      <span className="shrink-0 flex items-center justify-center rounded" style={{ width: 22, height: 22, background: parts[k] ? C.gold : "transparent", border: `1px solid ${parts[k] ? C.gold : C.border}` }}>
+        {parts[k] && <Check size={14} color={C.bg} />}
+      </span>
+      <span className="min-w-0 flex-1"><span className="block text-sm font-semibold">{label}</span><span className="block text-[11px] mt-0.5" style={{ color: C.textDim }}>{sub}</span></span>
+    </button>
+  );
+  const run = async () => {
+    setBusy(true); setMsg("");
+    const r = await onExport(parts);
+    setBusy(false);
+    setMsg(r.ok ? `書き出しました(${r.filename})` : r.message);
+  };
+  return (
+    <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
+      <div className="w-full sm:max-w-md flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface, border: `1px solid ${C.border}`, maxHeight: "88%", color: C.text }} onClick={(e) => e.stopPropagation()}>
+        <div className="shrink-0 flex items-center justify-between px-4" style={{ background: C.surfaceRaised, borderBottom: `1px solid ${C.border}`, paddingTop: 12, paddingBottom: 12 }}>
+          <span className="text-sm font-bold">用途別エクスポート</span>
+          <button onClick={onClose} aria-label="閉じる" style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center"><X size={20} color={C.textDim} /></button>
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          <div className="text-xs leading-relaxed" style={{ color: C.textDim }}>{seasonLabel(season)}のデータから、選んだ項目だけをJSONで書き出します。候補馬のチェック・印・順位・カテゴリは含みません(メモは馬一覧に含まれます)。完全バックアップとは別の形式で、復元には使えません。</div>
+          <Row k="horses" label="馬一覧" sub={`${horsesCount.toLocaleString()}頭(基本情報・メモ)`} />
+          <Row k="pedigree" label="血統データ" sub={`${pedigreeCount.toLocaleString()}件(ID・別名・矛盾情報を含む。全年度共通)`} />
+          <Row k="raceResults" label="レース結果" sub={`${raceCount}件(この年度)`} />
+          {msg && <div className="text-xs p-2 rounded-lg" role="status" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>{msg}</div>}
+        </div>
+        <div className="shrink-0 px-4 py-3" style={{ borderTop: `1px solid ${C.border}` }}>
+          <button onClick={run} disabled={!any || busy} className="w-full rounded-lg text-sm font-bold" aria-label="書き出す"
+            style={{ minHeight: 48, background: C.gold, color: C.bg, opacity: (!any || busy) ? 0.45 : 1 }}>{busy ? "書き出し中…" : "書き出す"}</button>
+        </div>
       </div>
     </div>
   );
