@@ -35,6 +35,7 @@ const SYNCED_RE = [
   /^horses-v1:\d{4}:chunk\d+$/,
   /^marks-v1:\d{4}$/,
   /^categories-v1:\d{4}$/,
+  /^race-results-v1:\d{4}$/,
 ];
 const SYNCED_EXACT = new Set(["pedigree-v1", "pedigree-conflicts-v1", "current-season-id-v1"]);
 const SEASON_KEY = "current-season-id-v1";

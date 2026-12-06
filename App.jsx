@@ -86,6 +86,7 @@ function seasonStorageKeys(season) {
     horses: `horses-v1:${season}`,
     marks: `marks-v1:${season}`,
     categories: `categories-v1:${season}`,
+    races: `race-results-v1:${season}`, // レース結果(年度ごと)
   };
 }
 // 旧バージョン(年度管理が無かった頃)のキー。初回起動時にのみ参照し、
@@ -2450,6 +2451,9 @@ function autoBackupRuleFor(key) {
   if (/^categories-v1:/.test(key)) {
     return { id: "categories", label: "カテゴリ", validate: (v) => Array.isArray(v), count: (v) => v.length };
   }
+  if (key.startsWith(RACE_KEY_PREFIX)) {
+    return { id: "races", label: "レース結果", validate: (v) => isRaceDB(v), count: (v) => v.races.length };
+  }
   if (key === PEDIGREE_STORAGE_KEY) {
     return {
       id: "pedigree", label: "血統データ",
@@ -2554,7 +2558,7 @@ async function saveJSONNow(key, value, opts) {
 async function listAutoBackups(season) {
   const ks = seasonStorageKeys(season);
   const out = [];
-  for (const key of [ks.marks, ks.categories, PEDIGREE_STORAGE_KEY]) {
+  for (const key of [ks.marks, ks.categories, ks.races, PEDIGREE_STORAGE_KEY]) {
     const rule = autoBackupRuleFor(key);
     try {
       const r = await window.storage.getStrict(bakKeyFor(key), false);
@@ -2882,7 +2886,7 @@ function hasPedigreeData(db) {
 // 現在の年度データ(馬・印・カテゴリ)と血統データをJSONバックアップとして書き出す。
 // horsesはCSVインポート時点で不要列(URL・母戦績・兄弟情報など)を
 // 既に含んでいないため、追加の除外処理は不要。
-function exportSeasonBackup(season, horses, marks, categories, pedigree) {
+function exportSeasonBackup(season, horses, marks, categories, pedigree, raceDB) {
   const backup = {
     formatVersion: 1,
     season,
@@ -2895,6 +2899,8 @@ function exportSeasonBackup(season, horses, marks, categories, pedigree) {
   // 血統データ(pedigree-v1。全年度共通)は現在の保存内容をそのまま同梱する。
   // 空(0頭)の場合は含めない(復元時に既存の血統データを空で上書きしないため)。
   if (hasPedigreeData(pedigree)) backup.pedigree = pedigree;
+  // レース結果(race-results-v1:<年度>。この年度の分だけ)も同梱する。0件の場合は含めない(復元時に既存のレース結果を空で上書きしないため)。
+  if (hasRaceData(raceDB)) backup.raceResults = raceDB;
   const json = JSON.stringify(backup);
   const d = new Date();
   const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -3035,8 +3041,510 @@ async function readSeasonBackupFile(file) {
   // pedigreeは新しいバックアップにだけ含まれる任意項目。無い・形式が正しくない場合は
   // 「血統データなし」として扱い、馬データ等はこれまでどおり復元できるようにする。
   if (!hasPedigreeData(data.pedigree)) data.pedigree = null;
+  // raceResultsも任意項目。無ければ「レース結果なし」(現在のレース結果には触れない)。
+  // あるのに形式が正しくない場合は、気づかずに取りこぼさないよう復元を止める。
+  if (data.raceResults === undefined || data.raceResults === null) data.raceResults = null;
+  else if (!isRaceDB(data.raceResults)) throw new Error("バックアップ内のレース結果の形式が正しくありません");
+  else if (data.raceResults.races.length === 0) data.raceResults = null;
   return data;
 }
+
+/* ============================================================
+   レース結果(世代限定戦の結果を手動で登録・管理する)
+   ------------------------------------------------------------
+   保存キー: race-results-v1:<年度> { version: 1, races: [Race] }(馬データ・印・カテゴリと同じ「年度ごとに別キー」)
+   Race = { id, name, date("YYYY-MM-DD"), grade, finish: [Entry], popularity: [Entry], createdAt, updatedAt }
+   Entry = { rank, horse: { id(登録番号), name, damNameYear } }
+   選べる馬は、その年度に登録されている馬だけ。馬は登録番号で紐付ける(馬名だけでは紐付けない)。
+   馬データ・血統データ・印・メモ・順位・候補馬には一切触れない。
+   ============================================================ */
+/*@@RACECORE-BEGIN*/
+const RACE_KEY_PREFIX = "race-results-v1:";
+const raceStorageKey = (season) => `${RACE_KEY_PREFIX}${season}`;
+const RACE_GRADE_OPTIONS = ["G1", "G2", "G3", "L", "OP", "その他"];
+const RACE_FINISH_INIT = 3;
+const RACE_POP_INIT = 1;
+const RACE_MAX_SLOTS = 30;
+
+function emptyRaceDB() { return { version: 1, races: [] }; }
+
+function raceDateOk(s) {
+  if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+function isRaceHorseRef(r) {
+  return !!r && typeof r === "object" && typeof r.id === "string" && r.id !== "" && typeof r.name === "string";
+}
+function isRaceEntryList(a) {
+  return Array.isArray(a) && a.every((e) => !!e && Number.isInteger(e.rank) && e.rank >= 1 && isRaceHorseRef(e.horse));
+}
+// 保存データとして読める形か(読み込み・復元・同期の取り込みの検証に使う。厳しすぎて読めなくならないよう、日付は文字列であればよい)
+function isRaceDB(db) {
+  return !!db && typeof db === "object" && !Array.isArray(db) && Array.isArray(db.races)
+    && db.races.every((r) => !!r && typeof r === "object" && typeof r.id === "string" && r.id !== ""
+      && typeof r.name === "string" && typeof r.date === "string" && typeof r.grade === "string"
+      && isRaceEntryList(r.finish) && isRaceEntryList(r.popularity));
+}
+function hasRaceData(db) { return isRaceDB(db) && db.races.length > 0; }
+
+// 馬の参照(登録番号。表示用に馬名・母名+生年を控えとして持つ)
+function raceHorseRef(h) {
+  return {
+    id: String(h.id),
+    name: String(h.name || ""),
+    damNameYear: String(h.damNameYear || ""),
+  };
+}
+const raceRefKey = (ref) => String(ref.id);
+
+// 編集中の入力(draft): { name, date, grade, finish: [ref|null...], popularity: [ref|null...] }
+// スロットの位置(0始まり)が着順・人気順(1始まり)。空のスロットは保存しない。
+function validateRaceDraft(d) {
+  const errors = [];
+  if (!String((d && d.name) || "").trim()) errors.push("レース名を入力してください");
+  if (!raceDateOk(d && d.date)) errors.push("開催日を入力してください");
+  if (!String((d && d.grade) || "").trim()) errors.push("グレードを選択または入力してください");
+  const dupCheck = (slots, label) => {
+    const seen = new Set();
+    (slots || []).forEach((h) => {
+      if (!h) return;
+      const k = raceRefKey(h);
+      if (seen.has(k)) errors.push(`「${h.name}」が${label}に重複して登録されています`);
+      seen.add(k);
+    });
+  };
+  dupCheck(d && d.finish, "着順");
+  dupCheck(d && d.popularity, "人気順");
+  const any = ((d && d.finish) || []).some(Boolean) || ((d && d.popularity) || []).some(Boolean);
+  if (!any) errors.push("着順または人気順に、馬を1頭以上登録してください");
+  return errors;
+}
+function slotsToEntries(slots) {
+  return (slots || []).map((h, i) => (h ? { rank: i + 1, horse: raceHorseRef(h) } : null)).filter(Boolean);
+}
+function buildRaceFromDraft(d, base, now, newId) {
+  return {
+    id: base ? base.id : newId(),
+    name: String(d.name).trim(),
+    date: d.date,
+    grade: String(d.grade).trim(),
+    finish: slotsToEntries(d.finish),
+    popularity: slotsToEntries(d.popularity),
+    createdAt: base ? base.createdAt : now,
+    updatedAt: now,
+  };
+}
+function raceToDraft(race) {
+  const toSlots = (entries, min) => {
+    const max = Math.max(min, ...entries.map((e) => e.rank));
+    const a = Array(max).fill(null);
+    entries.forEach((e) => { a[e.rank - 1] = e.horse; });
+    return a;
+  };
+  return {
+    name: race.name, date: race.date, grade: race.grade,
+    finish: toSlots(race.finish, RACE_FINISH_INIT),
+    popularity: toSlots(race.popularity, RACE_POP_INIT),
+  };
+}
+// 開催日の新しい順(同じ日は登録が新しい順)
+function sortRaces(races) {
+  return [...races].sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    if ((a.createdAt || 0) !== (b.createdAt || 0)) return (a.createdAt || 0) < (b.createdAt || 0) ? 1 : -1;
+    return a.id < b.id ? 1 : -1;
+  });
+}
+function upsertRace(db, race) {
+  const races = db.races.some((r) => r.id === race.id)
+    ? db.races.map((r) => (r.id === race.id ? race : r))
+    : [...db.races, race];
+  return { ...db, version: 1, races };
+}
+function removeRace(db, id) { return { ...db, races: db.races.filter((r) => r.id !== id) }; }
+function formatRaceDate(s) { return typeof s === "string" ? s.replace(/-/g, "/") : ""; }
+
+// 馬の検索(その年度の馬だけ)。items: [{id, name, damNameYear, dam, sex}]。馬名・母名+生年・登録番号に一致するものを返す。
+function raceSearchNorm(s) { return String(s || "").normalize("NFKC").toLowerCase().replace(/\s+/g, ""); }
+function searchRaceHorses(items, query, limit) {
+  const q = raceSearchNorm(query);
+  if (!q) return { items: [], total: 0 };
+  const scored = [];
+  for (const it of items) {
+    const n = raceSearchNorm(it.name);
+    let s = -1;
+    if (n === q) s = 0;
+    else if (n.startsWith(q)) s = 1;
+    else if (n.includes(q)) s = 2;
+    else if (raceSearchNorm(it.id).includes(q)) s = 3;
+    else if (raceSearchNorm(it.damNameYear || it.dam).includes(q)) s = 4;
+    if (s >= 0) scored.push({ s, it });
+  }
+  scored.sort((a, b) => (a.s - b.s) || (a.it.name < b.it.name ? -1 : a.it.name > b.it.name ? 1 : 0) || (a.it.id < b.it.id ? -1 : 1));
+  return { items: scored.slice(0, limit || 60).map((x) => x.it), total: scored.length };
+}
+/*@@RACECORE-END*/
+
+/* ------------------------------------------------------------
+   レース結果の保存・読み込み(血統データと同じ安全な方式)
+   - 読み込み: 「ない」は空として扱い、読めない・形式が壊れているときは例外(空として上書きしない)
+   - 保存: 直前の版を退避(bak-v1:race-results-v1) → 本体を書く → 読み戻して内容を照合
+          → 照合できなければ保存前の内容へ戻す
+   ------------------------------------------------------------ */
+async function loadRaceDBStrict(season) {
+  const key = raceStorageKey(season);
+  const v = await loadJSONOrThrow(key, null);
+  if (v === null) return emptyRaceDB();
+  if (!isRaceDB(v)) throw new StorageLoadError(`レース結果の形式が正しくありません(${key})`, "integrity", key);
+  return v;
+}
+
+// 戻り値: { ok:true } | { ok:false, message }。例外は投げない。指定した年度のキーだけを書く。
+async function saveRaceDBVerified(season, next) {
+  const key = raceStorageKey(season);
+  if (!isRaceDB(next)) return { ok: false, message: "レース結果のデータが正しくないため、保存を中止しました(データは変更していません)" };
+  let prevRaw = null;
+  try {
+    prevRaw = await window.storage.getStrict(key, false);
+  } catch (e) {
+    return { ok: false, message: "現在のレース結果を確認できなかったため、保存を中止しました(データは変更していません)" };
+  }
+  const saved = await saveJSON(key, next, { forceBackup: true });
+  if (!saved) return { ok: false, message: "保存に失敗しました(レース結果は変更されていません)" };
+  let verified = false;
+  try {
+    const back = await loadRaceDBStrict(season);
+    verified = JSON.stringify(back) === JSON.stringify(next);
+  } catch (e) { verified = false; }
+  if (verified) return { ok: true };
+  let restored = false;
+  try {
+    if (prevRaw && prevRaw.found) await window.storage.set(key, prevRaw.value, false);
+    else await window.storage.delete(key, false);
+    restored = true;
+  } catch (e) { restored = false; }
+  return { ok: false, message: restored ? "保存を確認できなかったため、元のレース結果へ戻しました" : "保存を確認できず、元へ自動で戻せませんでした。レース結果を確認してください" };
+}
+const newRaceId = () => `r_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+const todayLocalStr = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+const hasRegId = (id) => !!id && !/__\d+$/.test(String(id)); // 登録番号が空の馬には「馬名__連番」の代替IDが付く
+
+function RaceGradeBadge({ grade }) {
+  const major = /^G[123]$/.test(grade);
+  return (
+    <span className="shrink-0 px-1.5 py-0.5 rounded text-[11px] font-bold"
+      style={{ background: major ? `${C.gold}22` : C.surfaceRaised, color: major ? C.gold : C.textDim, border: `1px solid ${major ? C.goldSoft : C.border}` }}>{grade}</span>
+  );
+}
+
+/* レース結果の一覧(開催日の新しい順) */
+function RaceResultsScreen({ raceDB, loadError, seasonText, onAdd, onOpen }) {
+  const races = useMemo(() => sortRaces(raceDB ? raceDB.races : []), [raceDB]);
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 pb-10" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+      <div className="flex items-center justify-between mb-3">
+        <div className="text-sm font-bold">レース結果 <span className="text-xs font-normal" style={{ color: C.textDim }}>{seasonText} ・ {races.length}件</span></div>
+        <button onClick={onAdd} disabled={!!loadError || !raceDB} aria-label="レースを追加"
+          className="flex items-center justify-center rounded-lg"
+          style={{ minWidth: 44, minHeight: 44, background: C.gold, color: C.bg, opacity: (loadError || !raceDB) ? 0.4 : 1 }}>
+          <Plus size={20} />
+        </button>
+      </div>
+      {loadError && (
+        <div className="mb-3 p-3 rounded-lg text-xs leading-relaxed" style={{ background: `${C.danger}22`, border: `1px solid ${C.danger}`, color: C.danger }}>
+          レース結果を読み込めませんでした。上書きを防ぐため、登録・編集・削除は停止しています。({loadError})
+        </div>
+      )}
+      {!loadError && races.length === 0 && (
+        <div className="text-center py-16 text-sm leading-relaxed" style={{ color: C.textDim }}>
+          この年度に登録されたレースはありません。<br />右上の「＋」から登録できます。
+        </div>
+      )}
+      <div className="space-y-2">
+        {races.map((r) => (
+          <button key={r.id} onClick={() => onOpen(r.id)} className="w-full flex items-center gap-3 px-3 py-3 rounded-xl text-left"
+            style={{ background: C.surface, border: `1px solid ${C.border}`, minHeight: 56 }}>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-bold break-words">{r.name}</div>
+              <div className="text-xs mt-0.5" style={{ color: C.textDim }}>{formatRaceDate(r.date)}</div>
+            </div>
+            <RaceGradeBadge grade={r.grade} />
+            <ChevronRight size={16} color={C.textDim} />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* 馬の選択(現在の年度の馬だけ。同名馬は母名+生年・登録番号で区別する) */
+function RaceHorsePicker({ title, currentHorses, excludeKeys, onPick, onClose }) {
+  const [q, setQ] = useState("");
+  const all = useMemo(() => currentHorses.map((h) => ({ id: String(h.id), name: h.name || "", damNameYear: h.damNameYear || "", dam: h.dam || "", sex: h.sex || "" })), [currentHorses]);
+  const res = useMemo(() => searchRaceHorses(all, q, 60), [all, q]);
+  const nameCount = useMemo(() => {
+    const m = new Map();
+    res.items.forEach((x) => m.set(x.name, (m.get(x.name) || 0) + 1));
+    return m;
+  }, [res]);
+  return (
+    <div className="absolute inset-0 z-50 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
+      <div className="w-full sm:max-w-md flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface, border: `1px solid ${C.border}`, height: "88%" }} onClick={(e) => e.stopPropagation()}>
+        <div className="shrink-0 flex items-center justify-between px-4" style={{ background: C.surfaceRaised, borderBottom: `1px solid ${C.border}`, paddingTop: 12, paddingBottom: 12 }}>
+          <span className="text-sm font-bold">{title}</span>
+          <button onClick={onClose} aria-label="閉じる" style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center"><X size={20} color={C.textDim} /></button>
+        </div>
+        <div className="shrink-0 px-4 pt-3 pb-2">
+          <div className="flex items-center gap-2 px-3 py-2 rounded-lg" style={{ background: C.bg, border: `1px solid ${C.border}` }}>
+            <Search size={15} color={C.textDim} />
+            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="馬名・母名・登録番号で検索" autoFocus className="flex-1 bg-transparent outline-none text-sm" style={{ color: C.text, minWidth: 0 }} aria-label="馬を検索" />
+          </div>
+          <div className="text-[11px] mt-1.5" style={{ color: C.textDim }}>現在の年度の馬から検索します(全{all.length.toLocaleString()}頭)</div>
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          {!q.trim() ? (
+            <div className="text-center py-10 text-sm" style={{ color: C.textDim }}>馬名・母名・登録番号を入力してください</div>
+          ) : res.items.length === 0 ? (
+            <div className="text-center py-10 text-sm" style={{ color: C.textDim }}>該当する馬がいません</div>
+          ) : (
+            <div className="space-y-1.5">
+              {res.items.map((it) => {
+                const used = excludeKeys.has(raceRefKey(it));
+                return (
+                  <button key={raceRefKey(it)} disabled={used} onClick={() => onPick(it)} className="w-full text-left px-3 py-2.5 rounded-lg"
+                    style={{ background: C.bg, border: `1px solid ${C.border}`, opacity: used ? 0.45 : 1, minHeight: 56 }}>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-bold break-words min-w-0">{it.name}</span>
+                      {it.sex && <span className="text-[11px] shrink-0" style={{ color: sexColor(it.sex) }}>{it.sex}</span>}
+                      {nameCount.get(it.name) > 1 && <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded" style={{ background: `${C.gold}22`, color: C.gold }}>同名あり</span>}
+                      {used && <span className="shrink-0 text-[10px]" style={{ color: C.textDim }}>登録済み</span>}
+                    </div>
+                    <div className="text-[11px] mt-0.5 leading-snug" style={{ color: C.textDim }}>
+                      母名+生年: {it.damNameYear || it.dam || "-"}<br />
+                      登録番号: {hasRegId(it.id) ? it.id : "なし"}
+                    </div>
+                  </button>
+                );
+              })}
+              {res.total > res.items.length && <div className="text-[11px] px-1 pt-1" style={{ color: C.textDim }}>先頭{res.items.length}件を表示(全{res.total}件)。絞り込んでください。</div>}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* レースの新規登録・編集 */
+function RaceEditor({ initial, onSave, onClose, currentHorses }) {
+  const [draft, setDraft] = useState(() => (initial ? raceToDraft(initial) : {
+    name: "", date: todayLocalStr(), grade: "G1",
+    finish: Array(RACE_FINISH_INIT).fill(null), popularity: Array(RACE_POP_INIT).fill(null),
+  }));
+  const [gradeSel, setGradeSel] = useState(() => (!initial || RACE_GRADE_OPTIONS.includes(initial.grade) ? (initial ? initial.grade : "G1") : "__custom__"));
+  const initialJson = useRef(null);
+  if (initialJson.current === null) initialJson.current = JSON.stringify(draft);
+  const dirty = JSON.stringify(draft) !== initialJson.current;
+  const [picker, setPicker] = useState(null); // { kind, index }
+  const [errors, setErrors] = useState([]);
+  const [serverMsg, setServerMsg] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+
+  const setSlot = (kind, i, h) => setDraft((p) => ({ ...p, [kind]: p[kind].map((x, j) => (j === i ? h : x)) }));
+  const addSlot = (kind) => setDraft((p) => (p[kind].length >= RACE_MAX_SLOTS ? p : { ...p, [kind]: [...p[kind], null] }));
+  const removeSlot = (kind, i) => setDraft((p) => ({ ...p, [kind]: p[kind].filter((_, j) => j !== i) }));
+  const submit = async () => {
+    const errs = validateRaceDraft(draft);
+    setErrors(errs);
+    if (errs.length > 0) return;
+    setSaving(true);
+    setServerMsg(null);
+    const r = await onSave(buildRaceFromDraft(draft, initial, Date.now(), newRaceId));
+    setSaving(false);
+    if (r && !r.ok) setServerMsg(r.message);
+  };
+  const tryClose = () => { if (dirty) setConfirmClose(true); else onClose(); };
+
+  const section = (kind, label, unit, initCount) => (
+    <div className="mb-5">
+      <div className="text-xs font-bold mb-2" style={{ color: C.gold }}>{label}</div>
+      <div className="space-y-2">
+        {draft[kind].map((h, i) => (
+          <div key={i} className="flex items-center gap-2">
+            <span className="shrink-0 text-xs font-semibold text-right" style={{ width: 62, color: C.textDim }}>{i + 1}{unit}</span>
+            <button onClick={() => setPicker({ kind, index: i })} aria-label={`${i + 1}${unit}の馬を選択`}
+              className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3 rounded-lg text-left"
+              style={{ minHeight: 44, background: C.bg, border: `1px solid ${h ? C.goldSoft : C.border}` }}>
+              <span className="min-w-0">
+                {h ? (<>
+                  <span className="block text-sm font-semibold break-words">{h.name}</span>
+                  <span className="block text-[10px]" style={{ color: C.textDim }}>{h.damNameYear || "-"}</span>
+                </>) : <span className="text-sm" style={{ color: C.textDim }}>馬を選択</span>}
+              </span>
+              <Search size={14} color={C.textDim} className="shrink-0" />
+            </button>
+            {h && (
+              <button onClick={() => setSlot(kind, i, null)} aria-label={`${i + 1}${unit}の馬を解除`} className="shrink-0 flex items-center justify-center rounded-lg"
+                style={{ minWidth: 40, minHeight: 44, color: C.textDim, border: `1px solid ${C.border}` }}><X size={15} /></button>
+            )}
+            {i >= initCount && (
+              <button onClick={() => removeSlot(kind, i)} aria-label={`${i + 1}${unit}の欄を削除`} className="shrink-0 flex items-center justify-center rounded-lg"
+                style={{ minWidth: 40, minHeight: 44, color: C.danger, border: `1px solid ${C.danger}` }}><Trash2 size={15} /></button>
+            )}
+          </div>
+        ))}
+      </div>
+      <button onClick={() => addSlot(kind)} disabled={draft[kind].length >= RACE_MAX_SLOTS} aria-label={`${kind === "finish" ? "着順" : "人気順"}を追加`}
+        className="mt-2 w-full flex items-center justify-center gap-1 rounded-lg text-xs font-semibold"
+        style={{ minHeight: 44, color: C.gold, border: `1px dashed ${C.goldSoft}` }}>
+        <Plus size={14} />{draft[kind].length + 1}{unit}を追加
+      </button>
+    </div>
+  );
+
+  const excludeKeys = new Set();
+  if (picker) draft[picker.kind].forEach((h, i) => { if (h && i !== picker.index) excludeKeys.add(raceRefKey(h)); });
+
+  return (
+    <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }}>
+      <div className="w-full sm:max-w-md flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface, border: `1px solid ${C.border}`, height: "94%" }}>
+        <div className="shrink-0 flex items-center justify-between px-4" style={{ background: C.surfaceRaised, borderBottom: `1px solid ${C.border}`, paddingTop: "max(12px, env(safe-area-inset-top))", paddingBottom: 12 }}>
+          <span className="text-sm font-bold">{initial ? "レースを編集" : "レースを登録"}</span>
+          <button onClick={tryClose} aria-label="閉じる" style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center"><X size={20} color={C.textDim} /></button>
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-4 pb-4" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          <label className="block text-xs font-bold mb-1" style={{ color: C.gold }}>レース名</label>
+          <input value={draft.name} onChange={(e) => setDraft((p) => ({ ...p, name: e.target.value }))} placeholder="例: 阪神ジュベナイルフィリーズ" aria-label="レース名"
+            className="w-full px-3 rounded-lg outline-none mb-4" style={{ minHeight: 44, background: C.bg, border: `1px solid ${C.border}`, color: C.text }} />
+          <label className="block text-xs font-bold mb-1" style={{ color: C.gold }}>開催日</label>
+          <input type="date" value={draft.date} onChange={(e) => setDraft((p) => ({ ...p, date: e.target.value }))} aria-label="開催日"
+            className="w-full px-3 rounded-lg outline-none mb-4" style={{ minHeight: 44, background: C.bg, border: `1px solid ${C.border}`, color: C.text, colorScheme: "dark" }} />
+          <label className="block text-xs font-bold mb-1" style={{ color: C.gold }}>グレード</label>
+          <select value={gradeSel} aria-label="グレード"
+            onChange={(e) => { const v = e.target.value; setGradeSel(v); setDraft((p) => ({ ...p, grade: v === "__custom__" ? "" : v })); }}
+            className="w-full px-3 rounded-lg outline-none mb-2" style={{ minHeight: 44, background: C.bg, border: `1px solid ${C.border}`, color: C.text }}>
+            {RACE_GRADE_OPTIONS.map((g) => <option key={g} value={g}>{g}</option>)}
+            <option value="__custom__">自由入力</option>
+          </select>
+          {gradeSel === "__custom__" && (
+            <input value={draft.grade} onChange={(e) => setDraft((p) => ({ ...p, grade: e.target.value }))} placeholder="グレードを入力(例: 3勝クラス)" aria-label="グレード(自由入力)"
+              className="w-full px-3 rounded-lg outline-none mb-2" style={{ minHeight: 44, background: C.bg, border: `1px solid ${C.border}`, color: C.text }} />
+          )}
+          <div className="mb-4" />
+          {section("finish", "着順", "着", RACE_FINISH_INIT)}
+          {section("popularity", "人気順", "人気", RACE_POP_INIT)}
+          {errors.length > 0 && (
+            <div className="p-3 rounded-lg text-xs leading-relaxed" style={{ background: `${C.danger}22`, border: `1px solid ${C.danger}`, color: C.danger }}>
+              {errors.map((e, i) => <div key={i}>・{e}</div>)}
+            </div>
+          )}
+          {serverMsg && (
+            <div className="mt-2 p-3 rounded-lg text-xs leading-relaxed" style={{ background: `${C.danger}22`, border: `1px solid ${C.danger}`, color: C.danger }}>{serverMsg}</div>
+          )}
+        </div>
+        <div className="shrink-0 px-4" style={{ borderTop: `1px solid ${C.border}`, paddingTop: 12, paddingBottom: "max(16px, env(safe-area-inset-bottom))" }}>
+          <button onClick={submit} disabled={saving} className="w-full rounded-lg text-sm font-bold" style={{ minHeight: 48, background: C.gold, color: C.bg, opacity: saving ? 0.6 : 1 }}>
+            {saving ? "保存中…" : (initial ? "変更を保存" : "登録する")}
+          </button>
+        </div>
+        {confirmClose && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center px-6" style={{ background: "rgba(0,0,0,0.7)" }}>
+            <div className="w-full max-w-sm rounded-2xl p-5" style={{ background: C.surface, border: `1px solid ${C.gold}` }}>
+              <p className="text-sm font-bold mb-2">入力を破棄しますか？</p>
+              <p className="text-xs mb-4" style={{ color: C.textDim }}>保存していない入力内容は失われます。</p>
+              <div className="flex gap-2">
+                <button onClick={() => setConfirmClose(false)} className="flex-1 py-3 rounded-lg text-sm font-semibold" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>入力を続ける</button>
+                <button onClick={onClose} className="flex-1 py-3 rounded-lg text-sm font-bold" style={{ background: C.danger, color: "#fff" }}>破棄する</button>
+              </div>
+            </div>
+          </div>
+        )}
+        {picker && (
+          <RaceHorsePicker
+            title={`${picker.index + 1}${picker.kind === "finish" ? "着馬" : "人気馬"}を選択`}
+            currentHorses={currentHorses} excludeKeys={excludeKeys}
+            onPick={(it) => { setSlot(picker.kind, picker.index, raceHorseRef(it)); setPicker(null); }}
+            onClose={() => setPicker(null)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* レースの詳細(馬名をタップすると馬の詳細へ) */
+function RaceDetail({ race, onClose, onEdit, onDelete, onOpenHorse }) {
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const doDelete = async () => {
+    setBusy(true);
+    const r = await onDelete(race.id);
+    setBusy(false);
+    if (r && !r.ok) { setMsg(r.message); setConfirmDel(false); }
+  };
+  const list = (label, unit, entries) => (
+    <div className="mb-5">
+      <div className="text-xs font-bold mb-2" style={{ color: C.gold }}>{label}</div>
+      {entries.length === 0 ? <div className="text-xs" style={{ color: C.textDim }}>登録なし</div> : (
+        <div className="space-y-1.5">
+          {entries.map((e) => (
+            <button key={e.rank} onClick={() => onOpenHorse(e.horse)} aria-label={`${e.rank}${unit} ${e.horse.name}`}
+              className="w-full flex items-center gap-3 px-3 rounded-lg text-left" style={{ minHeight: 48, background: C.bg, border: `1px solid ${C.border}` }}>
+              <span className="shrink-0 text-xs font-bold text-right" style={{ width: 44, color: C.gold }}>{e.rank}{unit}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold break-words">{e.horse.name}</span>
+                <span className="block text-[10px]" style={{ color: C.textDim }}>{e.horse.damNameYear || "-"}</span>
+              </span>
+              <ChevronRight size={15} color={C.textDim} />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+  return (
+    <div className="absolute inset-0 z-40 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.6)" }} onClick={onClose}>
+      <div className="w-full sm:max-w-md flex flex-col rounded-t-2xl sm:rounded-2xl overflow-hidden" style={{ background: C.surface, border: `1px solid ${C.border}`, height: "92%" }} onClick={(e) => e.stopPropagation()}>
+        <div className="shrink-0 flex items-center justify-between pl-4 pr-1" style={{ background: C.surfaceRaised, borderBottom: `1px solid ${C.border}`, paddingTop: "max(12px, env(safe-area-inset-top))", paddingBottom: 8 }}>
+          <div className="min-w-0 flex-1 py-1">
+            <div className="flex items-center gap-2"><RaceGradeBadge grade={race.grade} /><span className="text-xs" style={{ color: C.textDim }}>{formatRaceDate(race.date)}</span></div>
+            <h2 className="text-lg font-bold break-words mt-1">{race.name}</h2>
+          </div>
+          <button onClick={onClose} aria-label="閉じる" style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center shrink-0"><X size={20} color={C.textDim} /></button>
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-4 pb-4" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
+          {list("着順", "着", race.finish)}
+          {list("人気順", "人気", race.popularity)}
+          {msg && <div className="p-3 rounded-lg text-xs" style={{ background: `${C.danger}22`, border: `1px solid ${C.danger}`, color: C.danger }}>{msg}</div>}
+        </div>
+        <div className="shrink-0 px-4 flex gap-2" style={{ borderTop: `1px solid ${C.border}`, paddingTop: 12, paddingBottom: "max(16px, env(safe-area-inset-bottom))" }}>
+          <button onClick={() => setConfirmDel(true)} className="flex items-center justify-center gap-1 rounded-lg text-sm font-semibold" style={{ minHeight: 48, minWidth: 96, color: C.danger, border: `1px solid ${C.danger}` }}><Trash2 size={14} />削除</button>
+          <button onClick={onEdit} className="flex-1 flex items-center justify-center gap-1 rounded-lg text-sm font-bold" style={{ minHeight: 48, background: C.gold, color: C.bg }}><Pencil size={14} />編集</button>
+        </div>
+        {confirmDel && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center px-6" style={{ background: "rgba(0,0,0,0.7)" }}>
+            <div className="w-full max-w-sm rounded-2xl p-5" style={{ background: C.surface, border: `1px solid ${C.danger}` }}>
+              <p className="text-sm font-bold mb-2">このレースを削除しますか？</p>
+              <p className="text-xs mb-4 leading-relaxed" style={{ color: C.textDim }}>「{race.name}」({formatRaceDate(race.date)})の着順・人気順の登録を削除します。馬のデータ・印・メモには影響しません。</p>
+              <div className="flex gap-2">
+                <button onClick={() => setConfirmDel(false)} disabled={busy} className="flex-1 py-3 rounded-lg text-sm font-semibold" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>キャンセル</button>
+                <button onClick={doDelete} disabled={busy} className="flex-1 py-3 rounded-lg text-sm font-bold" style={{ background: C.danger, color: "#fff", opacity: busy ? 0.6 : 1 }}>{busy ? "削除中…" : "削除する"}</button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 
 /* ============================================================
    メインアプリ
@@ -3072,6 +3580,11 @@ export default function App() {
   const [sortBy, setSortBy] = useState("name");
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState(null);
+  // レース結果(年度ごとに別キー race-results-v1:<年度>。年度を切り替えると、その年度の分を読み込む)
+  const [raceDB, setRaceDB] = useState(null);           // null = 未読み込み/読み込み失敗
+  const [raceLoadError, setRaceLoadError] = useState(null);
+  const [raceEditor, setRaceEditor] = useState(null);   // { raceId: string|null }
+  const [raceDetailId, setRaceDetailId] = useState(null);
   const fileInputRef = useRef(null);
 
   // 候補馬画面専用の検索条件(通常の馬一覧の条件とは完全に独立して保持する)
@@ -3164,12 +3677,17 @@ export default function App() {
       const { horses: h, marks: m, categories: c, warning } = await loadSeasonData(season);
       // 血統データ(pedigree-v1)は年度非依存の共有データなので、一度だけ読み込んでおく。
       const db = await loadPedigreeDBStrict();
+      // レース結果(race-results-v1)。読めなくても他の機能は止めない(レース結果の編集だけを止め、上書きしない)
+      let raceLoaded = null, raceErr = null;
+      try { raceLoaded = await loadRaceDBStrict(season); } catch (e3) { raceErr = (e3 && e3.message) ? e3.message : String(e3); }
       const lastBackup = await loadJSON(LAST_BACKUP_KEY, null); // 表示用のみ。読めなくても支障なし
       setCurrentSeason(season);
       setHorses(h);
       setMarks(m);
       setCategories(c);
       setPedigreeDB(db);
+      setRaceDB(raceLoaded);
+      setRaceLoadError(raceErr);
       setDataWarning(warning);
       setLastBackupAt(typeof lastBackup === "number" ? lastBackup : null);
       setStorageWritesEnabled(true);
@@ -3238,10 +3756,17 @@ export default function App() {
     setSeasonSwitching(true);
     try {
       const { horses: h, marks: m, categories: c } = await loadSeasonData(season);
+      // その年度のレース結果。読めなくても年度の切り替えは止めない(その年度のレース結果の編集だけ止める)
+      let raceLoaded = null, raceErr = null;
+      try { raceLoaded = await loadRaceDBStrict(season); } catch (e3) { raceErr = (e3 && e3.message) ? e3.message : String(e3); }
       setCurrentSeason(season);
       setHorses(h);
       setMarks(m);
       setCategories(c);
+      setRaceDB(raceLoaded);
+      setRaceLoadError(raceErr);
+      setRaceEditor(null);
+      setRaceDetailId(null);
       await saveJSON(CURRENT_SEASON_KEY, season);
       // 検索・絞り込み条件を初期化(別年度のデータに対する条件を引き継がない)
       setQ({ name: "", sire: "", dam: "" });
@@ -3550,6 +4075,31 @@ export default function App() {
     return { ok: true, count, applied: res.applied, kept: res.kept, skipped: res.skipped || [] };
   };
 
+  // レース結果の保存(保存→読み戻して照合→失敗なら元へ戻す)。成功したときだけ画面の内容を更新する。
+  const commitRaceDB = async (next) => {
+    const r = await saveRaceDBVerified(currentSeason, next);
+    if (r.ok) setRaceDB(next);
+    return r;
+  };
+  const handleSaveRace = async (race) => {
+    if (!raceDB) return { ok: false, message: "レース結果を読み込めていないため、保存できません" };
+    const r = await commitRaceDB(upsertRace(raceDB, race));
+    if (r.ok) { setRaceEditor(null); setRaceDetailId(race.id); }
+    return r;
+  };
+  const handleDeleteRace = async (id) => {
+    if (!raceDB) return { ok: false, message: "レース結果を読み込めていないため、削除できません" };
+    const r = await commitRaceDB(removeRace(raceDB, id));
+    if (r.ok) setRaceDetailId(null);
+    return r;
+  };
+  // レース詳細の馬名タップ: 現在の年度の馬の既存の馬詳細を開く(見つからなければ案内を出す)
+  const openRaceHorse = (ref) => {
+    const cur = horses.find((h) => String(h.id) === ref.id);
+    if (cur) setSelected(cur);
+    else showToast("この馬は現在の年度の馬一覧に見つかりません");
+  };
+
   // バックアップJSONを選んだ時点ではまだ画面に反映しない。内容を検証し、
   // 現在の年度と一致するかどうかを確認モーダルで提示してから適用する。
   const handleBackupFileSelected = async (file) => {
@@ -3577,6 +4127,7 @@ export default function App() {
         backupBeforeWrite(ks.marks, true),
         backupBeforeWrite(ks.categories, true),
         hasPedigreeData(pendingRestore.pedigree) ? backupBeforeWrite(PEDIGREE_STORAGE_KEY, true) : Promise.resolve({ ok: true }),
+        pendingRestore.raceResults ? backupBeforeWrite(ks.races, true) : Promise.resolve({ ok: true }),
       ]);
       if (snaps.some((x) => !x.ok)) {
         showToast("現在のデータを退避できなかったため、復元を中止しました(データは変更していません)");
@@ -3609,15 +4160,24 @@ export default function App() {
           pedigreeFailed = true;
         }
       }
-      if (savedHorses.ok && savedMarks && savedCategories && pedigreeFailed) {
+      // レース結果(race-results-v1)は、バックアップに含まれている場合だけ置き換える(事前退避は上で済み)。
+      // 保存→読み戻して照合し、確認できなければ復元前の内容へ戻す。
+      let raceRestored = false, raceFailed = false;
+      if (pendingRestore.raceResults) {
+        const rr = await saveRaceDBVerified(currentSeason, pendingRestore.raceResults);
+        if (rr.ok) { setRaceDB(pendingRestore.raceResults); setRaceLoadError(null); raceRestored = true; } else raceFailed = true;
+      }
+      if (savedHorses.ok && savedMarks && savedCategories && raceFailed) {
+        showToast("馬データ等は復元しましたが、レース結果の保存に失敗したため元のレース結果のままです");
+      } else if (savedHorses.ok && savedMarks && savedCategories && pedigreeFailed) {
         showToast("馬データ等は復元しましたが、血統データの保存に失敗しました");
       } else if (savedHorses.ok && savedMarks && savedCategories) {
-        showToast(`${pendingRestore.horses.length.toLocaleString()}頭${pedigreeRestored ? "と血統データ" : ""}のバックアップを復元しました`);
+        showToast(`${pendingRestore.horses.length.toLocaleString()}頭${pedigreeRestored ? "と血統データ" : ""}${raceRestored ? "とレース結果" : ""}のバックアップを復元しました`);
       } else {
         showToast("画面には復元しましたが、保存には失敗しました(ストレージ障害の可能性)");
       }
       // 一部だけ保存できた状態を画面に残さないよう、保存に失敗した場合は実際の保存内容を読み直す
-      if (!(savedHorses.ok && savedMarks && savedCategories) || pedigreeFailed) await loadAll();
+      if (!(savedHorses.ok && savedMarks && savedCategories) || pedigreeFailed || raceFailed) await loadAll();
     } catch (e) {
       showToast("復元中にエラーが発生しました");
       console.error(e);
@@ -4151,7 +4711,7 @@ export default function App() {
           />
         </div>
 
-        {horses.length > 0 && (
+        {(
           <div className="flex gap-2 mt-3">
             <button
               onClick={() => setScreen("list")}
@@ -4171,6 +4731,15 @@ export default function App() {
                 border: `1px solid ${screen === "candidates" ? C.gold : C.border}`,
               }}
             ><Bookmark size={12} />候補馬 {checkedCount}</button>
+            <button
+              onClick={() => setScreen("races")}
+              className="flex-1 py-2 rounded-lg text-xs font-semibold"
+              style={{
+                background: screen === "races" ? C.gold : C.surfaceRaised,
+                color: screen === "races" ? C.bg : C.textDim,
+                border: `1px solid ${screen === "races" ? C.gold : C.border}`,
+              }}
+            >レース結果</button>
           </div>
         )}
 
@@ -4320,7 +4889,10 @@ export default function App() {
       </header>
 
       {/* メインコンテンツ */}
-      {horses.length === 0 ? (
+      {screen === "races" ? (
+        <RaceResultsScreen raceDB={raceDB} loadError={raceLoadError} seasonText={seasonLabel(currentSeason)}
+          onAdd={() => setRaceEditor({ raceId: null })} onOpen={(id) => setRaceDetailId(id)} />
+      ) : horses.length === 0 ? (
         <EmptyState onPick={() => fileInputRef.current?.click()} onRestore={() => backupFileInputRef.current?.click()} onSync={() => setSyncModalOpen(true)} importing={importing} />
       ) : screen === "candidates" ? (
         <CandidateScreen
@@ -4623,7 +5195,7 @@ export default function App() {
           currentSeason={currentSeason}
           horsesCount={horses.length}
           onExportSeason={() => {
-            const r = exportSeasonBackup(currentSeason, horses, marks, categories, pedigreeDB);
+            const r = exportSeasonBackup(currentSeason, horses, marks, categories, pedigreeDB, raceDB);
             setLastBackupAt(Date.now());
             return r;
           }}
@@ -4644,8 +5216,27 @@ export default function App() {
           backup={pendingRestore}
           currentSeason={currentSeason}
           restoring={restoring}
+          currentRaceCount={raceDB ? raceDB.races.length : 0}
           onCancel={() => setPendingRestore(null)}
           onConfirm={confirmRestore}
+        />
+      )}
+
+      {raceDetailId && raceDB && raceDB.races.find((r) => r.id === raceDetailId) && !raceEditor && (
+        <RaceDetail
+          race={raceDB.races.find((r) => r.id === raceDetailId)}
+          onClose={() => setRaceDetailId(null)}
+          onEdit={() => setRaceEditor({ raceId: raceDetailId })}
+          onDelete={handleDeleteRace}
+          onOpenHorse={openRaceHorse}
+        />
+      )}
+      {raceEditor && raceDB && (
+        <RaceEditor
+          initial={raceEditor.raceId ? raceDB.races.find((r) => r.id === raceEditor.raceId) || null : null}
+          currentHorses={horses}
+          onSave={handleSaveRace}
+          onClose={() => setRaceEditor(null)}
         />
       )}
 
@@ -6865,7 +7456,7 @@ function BackupModal({ currentSeason, horsesCount, onExportSeason, onPickRestore
 /* ============================================================
    バックアップ復元の確認モーダル — STEP7
    ============================================================ */
-function RestoreConfirmModal({ backup, currentSeason, restoring, onCancel, onConfirm }) {
+function RestoreConfirmModal({ backup, currentSeason, restoring, onCancel, onConfirm, currentRaceCount }) {
   const seasonMismatch = backup.season && backup.season !== currentSeason;
   return (
     <div className="absolute inset-0 z-50 flex items-end sm:items-center sm:justify-center" style={{ background: "rgba(0,0,0,0.7)" }} onClick={onCancel}>
@@ -6888,7 +7479,13 @@ function RestoreConfirmModal({ backup, currentSeason, restoring, onCancel, onCon
         <div className="text-xs leading-relaxed mb-4" style={{ color: C.textDim }}>
           <p className="mb-1">書き出し日時: {backup.exportedAt ? new Date(backup.exportedAt).toLocaleString("ja-JP") : "不明"}</p>
           <p className="mb-1">馬データ: {backup.horses.length.toLocaleString()}頭</p>
-          <p className="mb-2">血統データ: {backup.pedigree ? `${Object.keys(backup.pedigree.horses).length.toLocaleString()}頭分を含む` : "含まれていません"}</p>
+          <p className="mb-1">血統データ: {backup.pedigree ? `${Object.keys(backup.pedigree.horses).length.toLocaleString()}頭分を含む` : "含まれていません"}</p>
+          <p className="mb-2">レース結果: {backup.raceResults ? `${backup.raceResults.races.length.toLocaleString()}件を含む` : "含まれていません"}</p>
+          {backup.raceResults && (
+            <p className="mb-2" style={{ color: C.danger, fontWeight: 600 }}>
+              この年度のレース結果(現在{(currentRaceCount || 0).toLocaleString()}件)が、このバックアップの{backup.raceResults.races.length.toLocaleString()}件で置き換えられます。復元前の内容は、端末内に自動で退避します。
+            </p>
+          )}
           <p style={{ color: C.danger, fontWeight: 600 }}>
             現在「{seasonLabel(currentSeason)}」に表示されている馬データ・印・チェック・メモは、このバックアップの内容で置き換えられます。{backup.pedigree ? "全年度共通の血統データも、このバックアップの内容で置き換えられます。" : "血統データは変更されません。"}この操作は元に戻せません。
           </p>
