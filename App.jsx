@@ -3185,6 +3185,23 @@ function searchRaceHorses(items, query, limit) {
   scored.sort((a, b) => (a.s - b.s) || (a.it.name < b.it.name ? -1 : a.it.name > b.it.name ? 1 : 0) || (a.it.id < b.it.id ? -1 : 1));
   return { items: scored.slice(0, limit || 60).map((x) => x.it), total: scored.length };
 }
+// 表示用: 登録番号で現在の年度の馬データを引き、最新の馬名・母名+生年に差し替えた「表示用のコピー」を返す。
+// 保存済みのレース結果は書き換えない。馬データに見つからないときは、保存済みの控えをそのまま使う。
+function raceHorseIndex(horses) {
+  const m = new Map();
+  (horses || []).forEach((h) => { if (h && h.id != null) m.set(String(h.id), h); });
+  return m;
+}
+function resolveRaceHorse(ref, byId) {
+  const h = byId && byId.get(String(ref.id));
+  if (!h) return ref;
+  return { ...ref, name: String(h.name || ref.name || ""), damNameYear: String(h.damNameYear || ref.damNameYear || "") };
+}
+function resolveRaceView(race, byId) {
+  if (!race) return race;
+  const f = (entries) => entries.map((e) => ({ ...e, horse: resolveRaceHorse(e.horse, byId) }));
+  return { ...race, finish: f(race.finish), popularity: f(race.popularity) };
+}
 /*@@RACECORE-END*/
 
 /* ------------------------------------------------------------
@@ -5224,7 +5241,7 @@ export default function App() {
 
       {raceDetailId && raceDB && raceDB.races.find((r) => r.id === raceDetailId) && !raceEditor && (
         <RaceDetail
-          race={raceDB.races.find((r) => r.id === raceDetailId)}
+          race={resolveRaceView(raceDB.races.find((r) => r.id === raceDetailId), raceHorseIndex(horses))}
           onClose={() => setRaceDetailId(null)}
           onEdit={() => setRaceEditor({ raceId: raceDetailId })}
           onDelete={handleDeleteRace}
@@ -5233,7 +5250,7 @@ export default function App() {
       )}
       {raceEditor && raceDB && (
         <RaceEditor
-          initial={raceEditor.raceId ? raceDB.races.find((r) => r.id === raceEditor.raceId) || null : null}
+          initial={raceEditor.raceId ? resolveRaceView(raceDB.races.find((r) => r.id === raceEditor.raceId) || null, raceHorseIndex(horses)) : null}
           currentHorses={horses}
           onSave={handleSaveRace}
           onClose={() => setRaceEditor(null)}
