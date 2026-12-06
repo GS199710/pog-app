@@ -3176,7 +3176,7 @@ function raceToDraft(race) {
     popularity: toSlots(race.popularity, RACE_POP_INIT),
   };
 }
-// 開催日の並び(表示だけ。保存データは変えない)。order: "desc"=新しい順(既定) / "asc"=古い順
+// 開催日の並び(表示だけ。保存データは変えない)。order: "asc"=古い順(画面の既定) / "desc"=新しい順
 function sortRaces(races, order) {
   const sign = order === "asc" ? -1 : 1;
   return [...races].sort((a, b) => {
@@ -3273,7 +3273,7 @@ const raceFilterLabel = (f) => ["レース結果登録馬", f.pop3 && "1〜3人�
 // 用途別エクスポート(馬一覧・血統データ・レース結果)。印・候補馬チェック・順位・カテゴリは含めない。メモは馬ごとに note として含める。
 // parts: { horses, pedigree, raceResults }(true のものだけ出力)。読み取りのみで、保存データは変更しない。
 const EXPORT_KIND = "pog-export";
-function buildPurposeExport({ season, label, horses, marks, pedigree, pedigreeConflicts, raceDB, parts, now }) {
+function buildPurposeExport({ season, label, horses, marks, pedigree, pedigreeConflicts, raceDB, parts, now, includeNote = true }) {
   const out = { kind: EXPORT_KIND, exportVersion: 1, exportedAt: now || new Date().toISOString(), season, label, parts: [] };
   if (parts.horses) {
     out.parts.push("horses");
@@ -3282,7 +3282,7 @@ function buildPurposeExport({ season, label, horses, marks, pedigree, pedigreeCo
       const note = m && typeof m.note === "string" && m.note.trim() ? m.note : "";
       const base = { ...h };
       delete base.checked; delete base.categoryId; delete base.rank; delete base.mark; delete base.note;
-      return note ? { ...base, note } : base;
+      return (includeNote && note) ? { ...base, note } : base;
     });
   }
   if (parts.pedigree) {
@@ -3358,22 +3358,22 @@ function RaceResultsScreen({ raceDB, loadError, seasonText, sortOrder, onSortCha
   const races = useMemo(() => sortRaces(raceDB ? raceDB.races : [], sortOrder), [raceDB, sortOrder]);
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 pb-10" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
-      <div className="flex items-center justify-between mb-3">
-        <div className="text-sm font-bold">レース結果 <span className="text-xs font-normal" style={{ color: C.textDim }}>{seasonText} ・ {races.length}件</span></div>
+      <div className="flex items-center gap-2 mb-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-bold">レース結果</div>
+          <div className="text-[11px] truncate" style={{ color: C.textDim }}>{seasonText} ・ {races.length}件</div>
+        </div>
+        <button onClick={() => onSortChange(sortOrder === "asc" ? "desc" : "asc")}
+          aria-label={sortOrder === "asc" ? "日付順(古い順)。タップで新しい順に切り替え" : "日付順(新しい順)。タップで古い順に切り替え"}
+          className="shrink-0 flex items-center justify-center text-sm font-bold whitespace-nowrap"
+          style={{ minHeight: 44, minWidth: 44, padding: "0 6px", color: C.gold }}>
+          日付順 {sortOrder === "asc" ? "↑" : "↓"}
+        </button>
         <button onClick={onAdd} disabled={!!loadError || !raceDB} aria-label="レースを追加"
-          className="flex items-center justify-center rounded-lg"
+          className="shrink-0 flex items-center justify-center rounded-lg"
           style={{ minWidth: 44, minHeight: 44, background: C.gold, color: C.bg, opacity: (loadError || !raceDB) ? 0.4 : 1 }}>
           <Plus size={20} />
         </button>
-      </div>
-      <div className="flex gap-2 mb-3" role="group" aria-label="開催日の並び順">
-        {[["desc", "新しい順"], ["asc", "古い順"]].map(([v, label]) => (
-          <button key={v} onClick={() => onSortChange(v)} aria-pressed={sortOrder === v}
-            className="flex-1 rounded-lg text-xs font-semibold"
-            style={{ minHeight: 40, background: sortOrder === v ? C.gold : C.surfaceRaised, color: sortOrder === v ? C.bg : C.text, border: `1px solid ${sortOrder === v ? C.gold : C.border}` }}>
-            {label}
-          </button>
-        ))}
       </div>
       {loadError && (
         <div className="mb-3 p-3 rounded-lg text-xs leading-relaxed" style={{ background: `${C.danger}22`, border: `1px solid ${C.danger}`, color: C.danger }}>
@@ -3709,7 +3709,7 @@ export default function App() {
   applyTheme(theme); // 子コンポーネントの描画より前に色を切り替える
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [raceSort, setRaceSort] = useState("desc"); // レース結果の並び順(端末内に保存・全年度共通)
+  const [raceSort, setRaceSort] = useState("asc"); // レース結果の並び順(端末内に保存・全年度共通)
   const [raceEditor, setRaceEditor] = useState(null);   // { raceId: string|null }
   const [raceDetailId, setRaceDetailId] = useState(null);
   const fileInputRef = useRef(null);
@@ -3810,7 +3810,7 @@ export default function App() {
       const lastBackup = await loadJSON(LAST_BACKUP_KEY, null); // 表示用のみ。読めなくても支障なし
       let themeSaved = "dark";
       try { const v = await loadJSON(THEME_KEY, null); if (v === "white" || v === "dark") themeSaved = v; } catch (e5) { /* 読めなければ既定(ダーク) */ }
-      let sortSaved = "desc";
+      let sortSaved = "asc"; // 既定は古い順(保存済みの設定があればそちらを使う)
       try { const v = await loadJSON(RACE_SORT_KEY, null); if (v === "asc" || v === "desc") sortSaved = v; } catch (e4) { /* 読めなければ既定(新しい順) */ }
       setCurrentSeason(season);
       setHorses(h);
@@ -4235,7 +4235,7 @@ export default function App() {
     } catch (e) { /* 表示だけの処理 */ }
   }, [theme]);
   // 用途別エクスポート(読み取りのみ)。読み込みに失敗している項目は、空で書き出さないよう中止する。
-  const exportPurpose = async (parts) => {
+  const exportPurpose = async (parts, includeNote) => {
     if (loadError) return { ok: false, message: "データを読み込めていないため、書き出しを中止しました" };
     if (parts.raceResults && (raceLoadError || !raceDB)) return { ok: false, message: "レース結果を読み込めていないため、書き出しを中止しました" };
     let conflicts = null;
@@ -4243,7 +4243,7 @@ export default function App() {
       try { const list = await loadJSONOrThrow(PEDIGREE_CONFLICTS_STORAGE_KEY, []); if (Array.isArray(list) && list.length > 0) conflicts = list; }
       catch (e) { return { ok: false, message: "血統の矛盾データを読み込めなかったため、書き出しを中止しました" }; }
     }
-    const data = buildPurposeExport({ season: currentSeason, label: seasonLabel(currentSeason), horses, marks, pedigree: pedigreeDB, pedigreeConflicts: conflicts, raceDB, parts });
+    const data = buildPurposeExport({ season: currentSeason, label: seasonLabel(currentSeason), horses, marks, pedigree: pedigreeDB, pedigreeConflicts: conflicts, raceDB, parts, includeNote });
     const d = new Date();
     const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     const filename = `pog-export-${ymd}.json`;
@@ -7507,6 +7507,7 @@ function SettingsModal({ theme, onTheme, syncProblem, syncConnected, hasHorses, 
 /* 用途別エクスポート。馬一覧・血統データ・レース結果だけを書き出す(候補馬・印は含めない)。読み取りのみで、保存データは変更しない。 */
 function PurposeExportModal({ season, horsesCount, raceCount, pedigreeCount, onExport, onClose }) {
   const [parts, setParts] = useState({ horses: true, pedigree: true, raceResults: true });
+  const [includeNote, setIncludeNote] = useState(true); // メモを含める(既定: 含める)
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const any = parts.horses || parts.pedigree || parts.raceResults;
@@ -7521,7 +7522,7 @@ function PurposeExportModal({ season, horsesCount, raceCount, pedigreeCount, onE
   );
   const run = async () => {
     setBusy(true); setMsg("");
-    const r = await onExport(parts);
+    const r = await onExport(parts, includeNote);
     setBusy(false);
     setMsg(r.ok ? `書き出しました(${r.filename})` : r.message);
   };
@@ -7533,8 +7534,15 @@ function PurposeExportModal({ season, horsesCount, raceCount, pedigreeCount, onE
           <button onClick={onClose} aria-label="閉じる" style={{ minHeight: 44, minWidth: 44 }} className="flex items-center justify-center"><X size={20} color={C.textDim} /></button>
         </div>
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2" style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain" }}>
-          <div className="text-xs leading-relaxed" style={{ color: C.textDim }}>{seasonLabel(season)}のデータから、選んだ項目だけをJSONで書き出します。候補馬のチェック・印・順位・カテゴリは含みません(メモは馬一覧に含まれます)。完全バックアップとは別の形式で、復元には使えません。</div>
-          <Row k="horses" label="馬一覧" sub={`${horsesCount.toLocaleString()}頭(基本情報・メモ)`} />
+          <div className="text-xs leading-relaxed" style={{ color: C.textDim }}>{seasonLabel(season)}のデータから、選んだ項目だけをJSONで書き出します。候補馬のチェック・印・順位・カテゴリは含みません(メモは「メモを含める」で選べます)。完全バックアップとは別の形式で、復元には使えません。</div>
+          <Row k="horses" label="馬一覧" sub={`${horsesCount.toLocaleString()}頭(基本情報。メモは下の設定に従う)`} />
+          <button onClick={() => setIncludeNote((v) => !v)} role="checkbox" aria-checked={includeNote} aria-label="メモを含める"
+            className="w-full flex items-center gap-3 px-3 text-left rounded-xl" style={{ minHeight: 48, marginLeft: 0, background: C.surfaceRaised, border: `1px solid ${includeNote ? C.gold : C.border}`, opacity: parts.horses ? 1 : 0.5 }}>
+            <span className="shrink-0 flex items-center justify-center rounded" style={{ width: 22, height: 22, background: includeNote ? C.gold : "transparent", border: `1px solid ${includeNote ? C.gold : C.border}` }}>
+              {includeNote && <Check size={14} color={C.bg} />}
+            </span>
+            <span className="min-w-0 flex-1"><span className="block text-sm font-semibold">メモを含める</span><span className="block text-[11px] mt-0.5" style={{ color: C.textDim }}>馬一覧に保存されているメモ(外しても、アプリ内のメモは変わりません)</span></span>
+          </button>
           <Row k="pedigree" label="血統データ" sub={`${pedigreeCount.toLocaleString()}件(ID・別名・矛盾情報を含む。全年度共通)`} />
           <Row k="raceResults" label="レース結果" sub={`${raceCount}件(この年度)`} />
           {msg && <div className="text-xs p-2 rounded-lg" role="status" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>{msg}</div>}
