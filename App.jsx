@@ -2836,6 +2836,23 @@ async function migrateLegacyDataIfNeeded() {
 // されているため loadHorsesChunked で結合して読み込む。
 // 分割保存導入前の単一キー(horses-v1:<season>)がまだ残っている場合は
 // それも読み込む(過去にインポートしたデータを失わないための後方互換)。
+// 兄弟馬の検索用: 馬データのある別年度の馬を読み取り専用で集める(保存はしない)。cache: Map(年度 → 馬の配列)
+async function loadOtherSeasonHorses(currentSeason, cache) {
+  const out = new Map();
+  for (const opt of generateSeasonOptions()) {
+    if (opt.id === String(currentSeason)) continue;
+    if (cache.has(opt.id)) { const c = cache.get(opt.id); if (c.length) out.set(opt.id, c); continue; }
+    let list = [];
+    try {
+      const meta = await loadJSON(horsesMetaKey(opt.id), null);
+      if (meta && meta.chunkCount) list = await loadHorsesChunked(opt.id);
+    } catch (e) { list = []; }
+    cache.set(opt.id, list);
+    if (list.length) out.set(opt.id, list);
+  }
+  return out;
+}
+
 async function loadSeasonData(season) {
   const keys = seasonStorageKeys(season);
   // 厳密な読み込み: 「ない」は空として扱うが、読めない/壊れている場合は例外(空として続行しない)。
@@ -3298,6 +3315,52 @@ function buildPurposeExport({ season, label, horses, marks, pedigree, pedigreeCo
 }
 /*@@EXPCORE-END*/
 
+/*@@SIBCORE-BEGIN*/
+// 取引価格の表示用整形(表示だけ。保存値は変えない)。数字なら「3,500万円」、数字以外は元の文字列、空は空。
+function formatTradePrice(v) {
+  const t = String(v == null ? "" : v).trim();
+  if (!t) return "";
+  const plain = t.replace(/,/g, "");
+  if (!/^\d+(\.\d+)?$/.test(plain) || (t.includes(",") && !/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t))) return t;
+  const [ip, fp] = plain.split(".");
+  return `${Number(ip).toLocaleString("en-US")}${fp ? "." + fp : ""}万円`;
+}
+
+// 母馬が血統データでIDレコードに解決できるときのIDキー(id:…)。解決できなければ null。
+function siblingMotherIdKey(horse, pedigreeDB) {
+  if (!pedigreeDB || !pedigreeDB.horses || !horse || !horse.dam) return null;
+  try {
+    const ref = pedigreeRootRefs(horse, pedigreeDB.horses).dam;
+    return ref && isPedigreeIdKey(ref.key) ? ref.key : null;
+  } catch (e) { return null; }
+}
+// 同じ母馬の別年度の馬を探す(読み取りのみ)。
+//  1) 両方の母がIDで解決でき、同じID → 兄弟 / 異なるID → 兄弟ではない
+//  2) どちらかが解決できないとき: 母名と母父が両方とも一致(どちらかの母父が空なら兄弟としない)した場合だけ兄弟
+// seasonMap: Map(年度 → 馬の配列)。現在の年度と、馬自身は対象外。父は条件に入れない。
+function findSiblingHorses(horse, currentSeason, seasonMap, pedigreeDB) {
+  if (!horse || !horse.dam) return [];
+  const myDamKey = pedigreeKey(horse.dam);
+  const mySireKey = pedigreeKey(horse.damSire || "");
+  const myId = siblingMotherIdKey(horse, pedigreeDB);
+  const out = [];
+  seasonMap.forEach((list, season) => {
+    if (String(season) === String(currentSeason)) return;
+    for (const h of list) {
+      if (!h || !h.dam) continue;
+      if (String(season) === String(currentSeason) && String(h.id) === String(horse.id)) continue;
+      const theirId = siblingMotherIdKey(h, pedigreeDB);
+      let match = false;
+      if (myId && theirId) match = myId === theirId;
+      else match = !!myDamKey && !!mySireKey && pedigreeKey(h.dam) === myDamKey && pedigreeKey(h.damSire || "") === mySireKey;
+      if (match) out.push({ id: h.id, name: h.name, season: String(season), compositeId: h.compositeId || `${season}:${h.id}` });
+    }
+  });
+  out.sort((a, b) => (a.season < b.season ? 1 : a.season > b.season ? -1 : 0) || String(a.name).localeCompare(String(b.name), "ja"));
+  return out;
+}
+/*@@SIBCORE-END*/
+
 /* ------------------------------------------------------------
    レース結果の保存・読み込み(血統データと同じ安全な方式)
    - 読み込み: 「ない」は空として扱い、読めない・形式が壊れているときは例外(空として上書きしない)
@@ -3709,6 +3772,10 @@ export default function App() {
   applyTheme(theme); // 子コンポーネントの描画より前に色を切り替える
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  // 兄弟馬: 戻る履歴(一時的な移動の元)と、兄弟馬の検索結果
+  const [siblingBack, setSiblingBack] = useState([]); // [{ season, compositeId, label, view }]
+  const [siblingState, setSiblingState] = useState({ key: null, list: [] });
+  const otherSeasonCache = useRef(new Map());
   const [raceSort, setRaceSort] = useState("asc"); // レース結果の並び順(端末内に保存・全年度共通)
   const [raceEditor, setRaceEditor] = useState(null);   // { raceId: string|null }
   const [raceDetailId, setRaceDetailId] = useState(null);
@@ -3793,6 +3860,8 @@ export default function App() {
   // 読めない・壊れている場合は例外にして、空データで続行しない(上書きを防ぐ)。
   const loadAll = useCallback(async () => {
     setLoadError(null);
+    otherSeasonCache.current = new Map();
+    setSiblingBack([]); // 読み込み直しでは保存されている年度に戻るので、戻る履歴は捨てる
     let season = DEFAULT_SEASON;
     try {
       // 保存層をIndexedDBに切り替える(旧ストレージに読めるデータがあれば
@@ -3884,11 +3953,39 @@ export default function App() {
   // 開いている画面もリセットする(別年度の調教師選択などを引きずらないため)。
   // 「最後に選択していた年度」を1つの文字列として保存するだけなので、
   // 年度一覧(別データ)との不整合が起きようがない設計にしている。
-  const switchSeason = async (season) => {
-    if (season === currentSeason) { setSeasonModalOpen(false); return; }
+  // opts.temporary: 兄弟馬の確認などの一時的な移動(現在の年度を保存しない=次回起動の年度は変わらない)
+  // opts.keepBack: 兄弟馬から兄弟馬への連続移動で、戻る履歴を残す / opts.openCompositeId: 移動先でこの馬の詳細を開く
+  // opts.restoreView: 戻るときに、移動前の画面状態(検索条件など)を復元する。戻り値: 成功したか
+  // 移動前の画面状態(表示画面・検索条件・並び順・ページなど)の保存と復元(メモリ上だけ)
+  const captureViewSnapshot = () => ({
+    screen, q, sex, regionFilter, selectedTrainers, selectedBreeders, selectedMonths, selectedDamSires, selectedDamLines, damLineRange,
+    categoryFilter, onlyMarked, raceFilter, candidateRaceFilter, page, sortBy, showFilters,
+    candidateQuery, candidateSex, candidateRegionFilter, candidateSelectedTrainers, candidateSelectedBreeders, candidateSelectedMonths,
+    candidateSelectedDamSires, candidateSelectedDamLines, candidateDamLineRange, candidateMarkFilter, candidateSortBy, candidateFiltersExpanded,
+  });
+  const applyViewSnapshot = (v) => {
+    if (!v) return;
+    setScreen(v.screen); setQ(v.q); setSex(v.sex); setRegionFilter(v.regionFilter); setSelectedTrainers(v.selectedTrainers);
+    setSelectedBreeders(v.selectedBreeders); setSelectedMonths(v.selectedMonths); setSelectedDamSires(v.selectedDamSires);
+    setSelectedDamLines(v.selectedDamLines); setDamLineRange(v.damLineRange); setCategoryFilter(v.categoryFilter);
+    setOnlyMarked(v.onlyMarked); setRaceFilter(v.raceFilter); setCandidateRaceFilter(v.candidateRaceFilter); setPage(v.page);
+    setSortBy(v.sortBy); setShowFilters(v.showFilters); setCandidateQuery(v.candidateQuery); setCandidateSex(v.candidateSex);
+    setCandidateRegionFilter(v.candidateRegionFilter); setCandidateSelectedTrainers(v.candidateSelectedTrainers);
+    setCandidateSelectedBreeders(v.candidateSelectedBreeders); setCandidateSelectedMonths(v.candidateSelectedMonths);
+    setCandidateSelectedDamSires(v.candidateSelectedDamSires); setCandidateSelectedDamLines(v.candidateSelectedDamLines);
+    setCandidateDamLineRange(v.candidateDamLineRange); setCandidateMarkFilter(v.candidateMarkFilter);
+    setCandidateSortBy(v.candidateSortBy); setCandidateFiltersExpanded(v.candidateFiltersExpanded);
+  };
+  const switchSeason = async (season, opts = {}) => {
+    if (season === currentSeason) { setSeasonModalOpen(false); return false; }
     setSeasonSwitching(true);
     try {
       const { horses: h, marks: m, categories: c } = await loadSeasonData(season);
+      let openHorse = null;
+      if (opts.openCompositeId) {
+        openHorse = h.find((x) => (x.compositeId || `${season}:${x.id}`) === opts.openCompositeId) || null;
+        if (!openHorse && !opts.restoreView) { showToast("移動先の馬が見つかりませんでした"); return false; } // 何も変えずに中止
+      }
       // その年度のレース結果。読めなくても年度の切り替えは止めない(その年度のレース結果の編集だけ止める)
       let raceLoaded = null, raceErr = null;
       try { raceLoaded = await loadRaceDBStrict(season); } catch (e3) { raceErr = (e3 && e3.message) ? e3.message : String(e3); }
@@ -3900,7 +3997,8 @@ export default function App() {
       setRaceLoadError(raceErr);
       setRaceEditor(null);
       setRaceDetailId(null);
-      await saveJSON(CURRENT_SEASON_KEY, season);
+      if (!opts.temporary) await saveJSON(CURRENT_SEASON_KEY, season); // 一時的な移動では保存しない
+      if (!opts.keepBack) setSiblingBack([]); // 通常の年度切り替えでは、戻る履歴を捨てる
       // 検索・絞り込み条件を初期化(別年度のデータに対する条件を引き継がない)
       setQ({ name: "", sire: "", dam: "" });
       setSex("");
@@ -3926,13 +4024,16 @@ export default function App() {
       setCandidateSelectedDamLines([]);
       setCandidateDamLineRange("");
       setCandidateMarkFilter("");
-      setSelected(null);
+      setSelected(openHorse);
       setScreen("list");
+      if (opts.restoreView) applyViewSnapshot(opts.restoreView);
       setSeasonModalOpen(false);
-      showToast(`${seasonLabel(season)}に切り替えました`);
+      showToast(opts.temporary ? `${seasonLabel(season)}を一時的に表示しています` : `${seasonLabel(season)}に切り替えました`);
+      return true;
     } catch (e) {
       showToast("年度の切り替えに失敗しました");
       console.error(e);
+      return false;
     } finally {
       setSeasonSwitching(false);
     }
@@ -3943,6 +4044,7 @@ export default function App() {
   // 戻るだけ。現在選択中の年度は削除できない(呼び出し元でもガードするが
   // ここでも二重に防止する)。pedigree-v1/pedigree-conflicts-v1には一切触れない。
   const deleteSeason = async (seasonId) => {
+    otherSeasonCache.current = new Map();
     if (seasonId === currentSeason) { showToast("選択中の年度は削除できません"); setSeasonDeleteTarget(null); return; }
     const keys = seasonStorageKeys(seasonId);
     try {
@@ -3998,6 +4100,7 @@ export default function App() {
 
   const handleImport = async (file) => {
     if (!file) return;
+    otherSeasonCache.current = new Map();
     setImporting(true);
     try {
       const text = await decodeFile(file);
@@ -4250,6 +4353,33 @@ export default function App() {
     saveBackupJsonFile(filename, JSON.stringify(data));
     return { ok: true, filename };
   };
+  // 兄弟馬の詳細へ移動(年度を一時的に切り替える。年度は保存しない)。移動前の年度・馬・画面状態を履歴に積む。
+  const openSibling = async (sib) => {
+    if (!selected) return;
+    const entry = { season: currentSeason, compositeId: selected.compositeId || `${currentSeason}:${selected.id}`, label: `${selected.name}・${seasonLabel(currentSeason)}`, view: captureViewSnapshot() };
+    const ok = await switchSeason(sib.season, { temporary: true, keepBack: true, openCompositeId: sib.compositeId });
+    if (ok) setSiblingBack((b) => [...b, entry]);
+  };
+  // 元の馬詳細へ戻る(移動前の年度・馬・画面状態を復元。年度は保存しない)
+  const goBackSibling = async () => {
+    const last = siblingBack[siblingBack.length - 1];
+    if (!last) return;
+    const ok = await switchSeason(last.season, { temporary: true, keepBack: true, openCompositeId: last.compositeId, restoreView: last.view });
+    if (ok) setSiblingBack((b) => b.slice(0, -1));
+  };
+  useEffect(() => { otherSeasonCache.current = new Map(); }, [currentSeason]);
+  useEffect(() => {
+    if (!selected) { setSiblingState({ key: null, list: [] }); return; }
+    let cancelled = false;
+    const key = `${currentSeason}:${selected.id}`;
+    (async () => {
+      try {
+        const map = await loadOtherSeasonHorses(currentSeason, otherSeasonCache.current);
+        if (!cancelled) setSiblingState({ key, list: findSiblingHorses(selected, currentSeason, map, pedigreeDB) });
+      } catch (e) { if (!cancelled) setSiblingState({ key, list: [] }); }
+    })();
+    return () => { cancelled = true; };
+  }, [selected && selected.id, currentSeason, pedigreeDB]); // eslint-disable-line react-hooks/exhaustive-deps
   // 並び順の変更: 画面はすぐ切り替え、端末内へ保存して読み戻す(レース結果のデータには触れない)
   const changeRaceSort = async (v) => {
     if (v !== "asc" && v !== "desc") return;
@@ -5428,7 +5558,10 @@ export default function App() {
           checked={!!marks[selected.id]?.checked}
           categories={categories}
           raceEntries={raceResultsForHorse(raceDB, selected.id)}
-          onClose={() => setSelected(null)}
+          siblings={siblingState.key === `${currentSeason}:${selected.id}` ? siblingState.list : []}
+          onOpenSibling={openSibling}
+          backInfo={siblingBack.length > 0 ? { label: siblingBack[siblingBack.length - 1].label, onBack: goBackSibling } : null}
+          onClose={() => { setSelected(null); setSiblingBack([]); }}
           onSetMark={(cid) => setMark(selected.id, cid)}
           onSetNote={(note) => setNote(selected.id, note)}
           onToggleChecked={() => toggleChecked(selected.id)}
@@ -5750,7 +5883,7 @@ function CandidateScreen({
 /* ============================================================
    詳細モーダル
    ============================================================ */
-function HorseDetail({ horse, mark, checked, categories, raceEntries, onClose, onSetMark, onSetNote, onToggleChecked, onViewPedigree, onRename, onAssignRank, onRemoveRank }) {
+function HorseDetail({ horse, mark, checked, categories, raceEntries, siblings, onOpenSibling, backInfo, onClose, onSetMark, onSetNote, onToggleChecked, onViewPedigree, onRename, onAssignRank, onRemoveRank }) {
   const rank = mark?.rank || null;
   // 馬名の編集: 鉛筆→入力→「変更する」→確認ポップアップ→確定した場合のみ保存
   const [editingName, setEditingName] = useState(false);
@@ -5846,6 +5979,14 @@ function HorseDetail({ horse, mark, checked, categories, raceEntries, onClose, o
           </button>
         </div>
 
+        {backInfo && (
+          <button onClick={backInfo.onBack} aria-label="元の馬詳細に戻る" className="shrink-0 w-full flex items-center gap-1.5 px-4 text-left"
+            style={{ minHeight: 44, background: C.surface, borderBottom: `1px solid ${C.border}`, color: C.gold }}>
+            <ChevronLeft size={16} />
+            <span className="text-xs font-semibold truncate">元の馬詳細に戻る({backInfo.label})</span>
+          </button>
+        )}
+
         <div
           className="flex-1 min-h-0 overflow-y-auto p-5"
           style={{ WebkitOverflowScrolling: "touch", overscrollBehavior: "contain", paddingBottom: "max(24px, env(safe-area-inset-bottom))" }}
@@ -5926,18 +6067,32 @@ function HorseDetail({ horse, mark, checked, categories, raceEntries, onClose, o
           ))}
         </div>
 
-        {extra.length > 0 && (
+        {(extra.length > 0 || (siblings && siblings.length > 0)) && (
           <details className="mt-3">
             <summary className="text-xs cursor-pointer flex items-center gap-1" style={{ color: C.textDim }}>
-              <ChevronDown size={12} />その他の情報（{extra.length}項目）
+              <ChevronDown size={12} />その他の情報（{extra.length + (siblings && siblings.length > 0 ? 1 : 0)}項目）
             </summary>
             <div className="mt-1 rounded-lg divide-y" style={{ background: C.surfaceRaised, border: `1px solid ${C.border}` }}>
               {extra.map(([k, v]) => (
                 <div key={k} className="flex px-3 py-1.5 text-xs">
                   <span className="w-20 shrink-0 truncate" style={{ color: C.textDim }}>{k}</span>
-                  <span className="truncate">{String(v)}</span>
+                  <span className="truncate">{k === "取引価格" ? formatTradePrice(v) : String(v)}</span>
                 </div>
               ))}
+              {siblings && siblings.length > 0 && (
+                <div className="px-3 py-1.5 text-xs">
+                  <div style={{ color: C.textDim }}>登録されている兄弟馬</div>
+                  <div className="mt-1 space-y-0.5">
+                    {siblings.map((sb) => (
+                      <button key={sb.compositeId} onClick={() => onOpenSibling(sb)} aria-label={`兄弟馬 ${sb.name}`}
+                        className="w-full flex items-center gap-1 text-left" style={{ minHeight: 36, color: C.gold }}>
+                        <span className="min-w-0 flex-1 break-words font-semibold">{sb.name}（{seasonLabel(sb.season)}年度）</span>
+                        <ChevronRight size={14} className="shrink-0" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </details>
         )}
